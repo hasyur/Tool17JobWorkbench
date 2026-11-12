@@ -774,7 +774,7 @@ namespace Tool17
         {
             if (String.IsNullOrWhiteSpace(salary) || salary.Trim() == "元" || salary.Trim() == "K" || salary.IndexOf("登录查看", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "未显示";
-            return salary;
+            return JobRules.FormatSalaryForComparison(salary);
         }
 
         private static IEnumerable<string> AllUrls(JobRecord job)

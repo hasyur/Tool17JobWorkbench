@@ -36,7 +36,6 @@ namespace Tool17
                 if (store.Data.Settings == null) store.Data.Settings = UserSettings.CreateDefault();
                 if (store.Data.Jobs == null) store.Data.Jobs = new System.Collections.Generic.List<JobRecord>();
                 if (store.Data.Settings.SearchTerms == null) store.Data.Settings.SearchTerms = UserSettings.CreateDefault().SearchTerms;
-                store.Data.Version = 1;
             }
             catch (Exception ex)
             {
@@ -55,15 +54,17 @@ namespace Tool17
                 return store;
             }
 
-            bool reparsed = false;
+            bool updateSalaryRules = store.Data.Version < WorkbenchData.CurrentVersion;
+            bool reparsed = updateSalaryRules;
             foreach (JobRecord job in store.Data.Jobs)
             {
-                if (job == null || !JobRules.NormalizeStoredSalary(job)) continue;
+                if (job == null || (!updateSalaryRules && !JobRules.NormalizeStoredSalary(job))) continue;
                 JobRules.Evaluate(job, store.Data.Settings);
                 reparsed = true;
             }
             if (reparsed)
             {
+                if (updateSalaryRules) store.Data.Version = WorkbenchData.CurrentVersion;
                 try { store.Save(); }
                 catch (Exception ex) { store.LoadError = "已重新筛选本地薪资，保存失败：" + ex.Message; }
             }

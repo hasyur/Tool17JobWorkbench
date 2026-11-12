@@ -8,9 +8,14 @@ namespace Tool17
 {
     public static class JobRules
     {
-        private static readonly Regex SalaryRange = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w)?\\s*[-~至到]\\s*(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex SalaryRange = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?\\s*[-~至到]\\s*(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex NumericSalary = new Regex("(?<!\\d)(\\d{4,6})\\s*元?", RegexOptions.CultureInvariant);
-        private static readonly Regex FixedPay = new Regex("(?:无责底薪|底薪|固定薪资|固定工资|保底薪资|保底工资)[^\\d]{0,12}(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex SingleRate = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex HourlyPay = new Regex("[/／]\\s*(?:小时|时)|时薪|按小时|每小时");
+        private static readonly Regex DailyPay = new Regex("[/／]\\s*[天日]|日薪|按天|按日|每天|每日");
+        private const int WorkdaysPerMonth = 6 * 52 / 12;
+        private const int WorkHoursPerMonth = WorkdaysPerMonth * 8;
+        private static readonly Regex FixedPay = new Regex("(?:无责底薪|底薪|固定薪资|固定工资|保底薪资|保底工资)[^\\d]{0,12}(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?(?:\\s*[/／]\\s*(?:小时|时|天|日))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex BossSalaryDigits = new Regex("[\uE031-\uE03A]");
         private static readonly Regex PrivateUseCharacters = new Regex("[\uE000-\uF8FF]");
 
@@ -74,11 +79,6 @@ namespace Tool17
                 needsReview = true;
                 job.Evidence.Add("薪资未显示，不能判断是否落在目标范围内");
             }
-            else if (IsNonMonthlySalary(job.SalaryText))
-            {
-                needsReview = true;
-                job.Evidence.Add("薪资按日或按小时计，需与月薪目标分开核实：" + job.SalaryText);
-            }
             else
             {
                 double min;
@@ -94,12 +94,13 @@ namespace Tool17
                     job.SalaryMaxK = (int)Math.Round(max, MidpointRounding.AwayFromZero);
                     int targetMin = settings == null ? 8 : settings.SalaryMinK;
                     int targetMax = settings == null ? 12 : settings.SalaryMaxK;
+                    string comparedPay = FormatSalaryForComparison(job.SalaryText, min, max);
                     if (max < targetMin || min > targetMax)
                     {
-                        Exclude(job, "薪資範圍與目標不重疊", "页面标注 " + job.SalaryText + "；目标为 " + targetMin + "–" + targetMax + "K/月");
+                        Exclude(job, "薪资范围与目标不重叠", "页面标注 " + comparedPay + "，目标为 " + targetMin + "–" + targetMax + "K/月");
                         return;
                     }
-                    job.Evidence.Add("页面标注薪资：" + job.SalaryText + "（按范围重叠匹配目标）");
+                    job.Evidence.Add("页面标注薪资：" + comparedPay + "（按范围重叠匹配目标）");
 
                     double detailMinimum;
                     double detailMaximum;
@@ -115,7 +116,9 @@ namespace Tool17
                     Match fixedPay = FixedPay.Match(detail);
                     if (fixedPay.Success)
                     {
-                        double fixedK = ConvertPayToK(fixedPay.Groups[1].Value, fixedPay.Groups[2].Value);
+                        int fixedPeriods = GetMonthlyPayPeriods(fixedPay.Value);
+                        string fixedUnit = fixedPay.Groups[2].Success || fixedPeriods == 1 ? fixedPay.Groups[2].Value : "元";
+                        double fixedK = ConvertPayToK(fixedPay.Groups[1].Value, fixedUnit) * fixedPeriods;
                         if (fixedK < targetMin && max >= targetMin)
                         {
                             needsReview = true;
@@ -223,7 +226,8 @@ namespace Tool17
             maximum = 0;
             if (String.IsNullOrWhiteSpace(text)) return false;
             text = NormalizeSalaryText(text);
-            if (PrivateUseCharacters.IsMatch(text) || IsNonMonthlySalary(text)) return false;
+            if (PrivateUseCharacters.IsMatch(text) || (HourlyPay.IsMatch(text) && DailyPay.IsMatch(text))) return false;
+            int monthlyPeriods = GetMonthlyPayPeriods(text);
             Match match = SalaryRange.Match(text);
             if (match.Success)
             {
@@ -231,14 +235,18 @@ namespace Tool17
                 string unit2 = match.Groups[4].Value;
                 if (unit1.Length == 0) unit1 = unit2;
                 if (unit2.Length == 0) unit2 = unit1;
-                double first;
-                double second;
-                if (!Double.TryParse(match.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out first)) return false;
-                if (!Double.TryParse(match.Groups[3].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out second)) return false;
-                minimum = ConvertPayToK(first.ToString(CultureInfo.InvariantCulture), unit1);
-                maximum = ConvertPayToK(second.ToString(CultureInfo.InvariantCulture), unit2);
-                if (minimum <= 0 || maximum < minimum) return false;
-                return true;
+                if (monthlyPeriods != 1 && unit1.Length == 0) unit1 = unit2 = "元";
+                minimum = Math.Round(ConvertPayToK(match.Groups[1].Value, unit1) * monthlyPeriods, 8);
+                maximum = Math.Round(ConvertPayToK(match.Groups[3].Value, unit2) * monthlyPeriods, 8);
+                return minimum > 0 && maximum >= minimum;
+            }
+            if (monthlyPeriods != 1)
+            {
+                Match rate = SingleRate.Match(text);
+                if (!rate.Success) return false;
+                string unit = rate.Groups[2].Success ? rate.Groups[2].Value : "元";
+                minimum = maximum = Math.Round(ConvertPayToK(rate.Groups[1].Value, unit) * monthlyPeriods, 8);
+                return minimum > 0;
             }
             Match numeric = NumericSalary.Match(text);
             if (numeric.Success)
@@ -275,9 +283,27 @@ namespace Tool17
             return true;
         }
 
-        private static bool IsNonMonthlySalary(string text)
+        public static string FormatSalaryForComparison(string text)
         {
-            return ContainsAny(text, "/天", "/日", "日薪", "按天", "/时", "/小时", "时薪", "按小时");
+            double min;
+            double max;
+            return TryParseMonthlySalaryK(text, out min, out max) ? FormatSalaryForComparison(text, min, max) : text;
+        }
+
+        private static string FormatSalaryForComparison(string text, double min, double max)
+        {
+            int periods = GetMonthlyPayPeriods(text);
+            if (periods == 1) return text;
+            string range = min.ToString("0.###", CultureInfo.InvariantCulture);
+            if (max != min) range += "–" + max.ToString("0.###", CultureInfo.InvariantCulture);
+            return text + "，折合约 " + range + "K/月";
+        }
+
+        private static int GetMonthlyPayPeriods(string text)
+        {
+            if (HourlyPay.IsMatch(text)) return WorkHoursPerMonth;
+            if (DailyPay.IsMatch(text)) return WorkdaysPerMonth;
+            return 1;
         }
 
         public static bool IsSalaryPlaceholder(string text)

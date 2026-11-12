@@ -7,6 +7,7 @@ namespace Tool17
     [DataContract]
     public sealed class WorkbenchData
     {
+        public const int CurrentVersion = 2;
         [DataMember(Order = 1)] public int Version { get; set; }
         [DataMember(Order = 2)] public UserSettings Settings { get; set; }
         [DataMember(Order = 3)] public List<JobRecord> Jobs { get; set; }
@@ -20,7 +21,7 @@ namespace Tool17
         {
             return new WorkbenchData
             {
-                Version = 1,
+                Version = CurrentVersion,
                 Settings = UserSettings.CreateDefault(),
                 Jobs = new List<JobRecord>(),
                 LastStatus = "请先切到“BOSS 网页”标签手动登录，然后点击“立即更新”。"

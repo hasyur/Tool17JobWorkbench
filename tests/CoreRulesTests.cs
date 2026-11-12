@@ -20,6 +20,7 @@ internal static class CoreRulesTests
     private static void RunAll()
     {
         Run("salary range overlap", TestSalaryOverlap);
+        Run("daily and hourly pay are screened using the monthly estimate", TestMonthlyPayEstimate);
         Run("saved BOSS salary digits match ordinary detail pay", TestBossSalaryDigits);
         Run("training negatives", TestTrainingNegatives);
         Run("training lead exclusion", TestTrainingLead);
@@ -64,7 +65,28 @@ internal static class CoreRulesTests
         Assert(JobRules.TryParseMonthlySalaryK("8-13K·13薪", out min, out max), "expected salary parse");
         Assert(min == 8 && max == 13, "expected parsed range 8–13");
         Assert(JobRules.TryParseMonthlySalaryK("8千-1.2万", out min, out max) && min == 8 && max == 12, "mixed units should normalize to K");
-        Assert(!JobRules.TryParseMonthlySalaryK("300元/天", out min, out max), "day rate must not compare as monthly pay");
+    }
+
+    private static void TestMonthlyPayEstimate()
+    {
+        double min;
+        double max;
+        Assert(JobRules.TryParseMonthlySalaryK("300元/天", out min, out max) && min == 7.8 && max == 7.8, "day rate should use 26 working days");
+        Assert(JobRules.TryParseMonthlySalaryK("250-350元/天", out min, out max) && min == 6.5 && max == 9.1, "daily range should retain both endpoints");
+        Assert(JobRules.TryParseMonthlySalaryK("40-60元/小时", out min, out max) && min == 8.32 && max == 12.48, "hourly range should use 208 working hours");
+        Assert(JobRules.FormatSalaryForComparison("250-350元/天") == "250-350元/天，折合约 6.5–9.1K/月", "display should retain the source rate and label the estimate");
+
+        JobRecord low = GoodJob("Agent应用开发工程师", "负责开发智能体工作流", "5-30元/时");
+        JobRules.Evaluate(low, UserSettings.CreateDefault());
+        Assert(low.Decision == "exclude", "a read job below the monthly target must be excluded");
+        Assert(ContainsEvidence(low, "1.04–6.24K/月"), "exclusion should show the converted range");
+
+        JobRecord overlap = GoodJob("Agent应用开发工程师", "负责开发智能体工作流", "250-350元/天");
+        overlap.Description = "";
+        overlap.DetailStatus = "preview";
+        JobRules.Evaluate(overlap, UserSettings.CreateDefault());
+        Assert(overlap.Decision == "review", "a qualifying salary must not substitute for unread duties");
+        Assert(ContainsEvidence(overlap, "6.5–9.1K/月"), "review should show the converted range");
     }
 
     private static void TestBossSalaryDigits()
@@ -73,7 +95,7 @@ internal static class CoreRulesTests
         double max;
         Assert(JobRules.NormalizeSalaryText("\uE031\uE032\uE033\uE034\uE035\uE036\uE037\uE038\uE039\uE03A") == "0123456789", "known BOSS font digits should normalize");
         Assert(JobRules.TryParseMonthlySalaryK("\uE039-\uE032\uE034K·\uE032\uE034薪", out min, out max) && min == 8 && max == 13, "encoded 8–13K should match the target");
-        Assert(!JobRules.TryParseMonthlySalaryK("\uE036-\uE034\uE031元/时", out min, out max), "hourly pay cannot match a monthly target");
+        Assert(JobRules.TryParseMonthlySalaryK("\uE036-\uE034\uE031元/时", out min, out max) && min == 1.04 && max == 6.24, "encoded hourly rates should be converted after decoding");
         Assert(!JobRules.TryParseMonthlySalaryK("\uE03B8-12K", out min, out max), "unknown encoded digits must not be treated as partial amounts");
         JobRecord job = GoodJob("Agent应用开发工程师", "负责基于RAG开发知识库问答", "\uE039-\uE032\uE034K");
         job.ListingSalaryText = job.SalaryText;
