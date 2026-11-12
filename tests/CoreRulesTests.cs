@@ -31,6 +31,8 @@ internal static class CoreRulesTests
         Run("generic AI tool mention goes to review", TestGenericAiReview);
         Run("unproven technical title remains reviewable until details", TestGenericTechnicalTitle);
         Run("agent application with evidence is recommendable", TestAgentRecommendation);
+        Run("experience selection matches multiple page bands and can be cleared", TestExperienceSelection);
+        Run("missing or unfamiliar experience remains reviewable", TestUnknownExperience);
         Run("salary placeholders are treated as missing", TestSalaryPlaceholder);
         Run("salary discrepancy goes to review", TestSalaryDiscrepancy);
         Run("overlapping advertised band with below-target fixed base goes to review", TestOverlappingFixedBase);
@@ -170,6 +172,46 @@ internal static class CoreRulesTests
         JobRecord job = GoodJob("Agent应用开发工程师", "负责基于RAG构建企业知识库问答服务，集成大模型API并搭建智能体工作流。", "8-13K");
         JobRules.Evaluate(job, UserSettings.CreateDefault());
         Assert(job.Decision == "recommend", "strong role, city, overlapping pay, and detail evidence should recommend");
+    }
+
+    private static void TestExperienceSelection()
+    {
+        UserSettings settings = UserSettings.CreateDefault();
+        JobRecord job = GoodJob("AI应用开发工程师", "负责基于RAG构建知识库应用并集成大模型。", "8-12K");
+        settings.ExperienceFilters.Add("经验不限");
+        settings.ExperienceFilters.Add("1-3年");
+        job.Experience = "1 至 3 年";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend" && ContainsEvidence(job, "工作经验符合"), "a selected band should match after normalization");
+
+        job.Experience = "无需工作经验";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend", "an explicitly selected no-experience requirement should match");
+
+        job.Experience = "3-5年";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "exclude" && ContainsEvidence(job, "页面要求 3-5年"), "a different band should be excluded with evidence");
+
+        settings.ExperienceFilters.Clear();
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend", "clearing the selection should restore a previously excluded job");
+    }
+
+    private static void TestUnknownExperience()
+    {
+        UserSettings settings = UserSettings.CreateDefault();
+        settings.ExperienceFilters.Add("经验不限");
+        JobRecord job = GoodJob("Agent应用开发工程师", "负责开发RAG知识库和智能体工作流。", "8-12K");
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review" && ContainsEvidence(job, "未读取到工作经验"), "missing experience is not a no-experience requirement");
+
+        job.Experience = "2年以上";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review" && ContainsEvidence(job, "2年以上"), "unfamiliar bands should remain reviewable with the original value");
+
+        settings.ExperienceFilters = null;
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend", "legacy settings with no experience field should remain unrestricted");
     }
 
     private static void TestSalaryPlaceholder()

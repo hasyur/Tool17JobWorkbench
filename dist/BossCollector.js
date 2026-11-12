@@ -25,6 +25,10 @@
         var value = String(locationText || "").split(/[·•|]/)[0].trim();
         return value;
     }
+    function readExperience(text) {
+        var match = text.match(/(?:^|[^\d.])((?:工作)?经验不限|无需(?:工作)?经验|无经验要求|在校\s*[/／]\s*应届|在校生|应届(?:毕业)?生|\d+\s*[-－–—~～至到]\s*\d+\s*年|\d+\s*年\s*(?:及?以上|以下|以内|\+))/);
+        return match ? match[1] : "";
+    }
     function isVisible(node) {
         if (!node) return false;
         var style = window.getComputedStyle(node);
@@ -71,7 +75,6 @@
         var location = firstText(card, [".company-location", ".job-area", ".job-location"]);
         var cardText = clean(card);
         var infoText = firstText(card, [".job-info", ".job-card-info"]);
-        var experienceMatch = (infoText + " " + cardText).match(/经验不限|无需经验|应届生|(?:\d+[-至~]\d+年|\d+年以上|\d+年以下)/);
         var educationMatch = (infoText + " " + cardText).match(/学历不限|初中及以下|中专\/中技|中专|高中|大专|本科|硕士|博士/);
         var tagNodes = card.querySelectorAll(".tag-list,.job-card-footer,.job-labels,.job-tags");
         var tags = [];
@@ -85,7 +88,7 @@
         return {
             jobId: extractId(url), title: title, company: company, salaryText: salary,
             city: extractCity(location), locationText: location,
-            experience: experienceMatch ? experienceMatch[0] : "",
+            experience: readExperience(infoText) || readExperience(cardText),
             education: educationMatch ? educationMatch[0] : "",
             url: url, description: description, publishDateText: dateText
         };
@@ -98,14 +101,13 @@
         var company = firstText(document, [".job-banner .company-name", ".sider-company .company-name", ".job-company .name", ".boss-info .boss-name"]);
         var salary = firstText(document, [".job-banner .salary", ".job-banner .job-salary", ".job-primary .salary", ".salary"]);
         var meta = firstText(document, [".job-banner .job-info", ".job-primary .job-info"]);
-        var experienceMatch = meta.match(/经验不限|无需经验|应届生|(?:\d+[-至~]\d+年|\d+年以上|\d+年以下)/);
         var educationMatch = meta.match(/学历不限|中专\/中技|中专|高中|大专|本科|硕士|博士/);
         var dateText = firstText(document, [".job-banner .time", ".job-banner .job-time", ".job-update", "time"]);
         var description = extractDescription(detail);
         return {
             jobId: extractId(window.location.href), title: bannerTitle, company: company, salaryText: salary,
             city: extractCity(locationText), locationText: locationText,
-            experience: experienceMatch ? experienceMatch[0] : "",
+            experience: readExperience(meta),
             education: educationMatch ? educationMatch[0] : "",
             url: window.location.href, description: description, publishDateText: dateText
         };

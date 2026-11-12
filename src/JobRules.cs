@@ -8,6 +8,11 @@ namespace Tool17
 {
     public static class JobRules
     {
+        public static readonly IReadOnlyList<string> ExperienceOptions = Array.AsReadOnly(new[]
+        {
+            "经验不限", "在校/应届", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上"
+        });
+
         private static readonly Regex SalaryRange = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?\\s*[-~至到]\\s*(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex NumericSalary = new Regex("(?<!\\d)(\\d{4,6})\\s*元?", RegexOptions.CultureInvariant);
         private static readonly Regex SingleRate = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -153,6 +158,29 @@ namespace Tool17
                 }
             }
 
+            List<string> experienceFilters = settings == null ? null : settings.ExperienceFilters;
+            if (experienceFilters != null && experienceFilters.Count > 0)
+            {
+                string experience = NormalizeExperience(job.Experience);
+                if (!ExperienceOptions.Contains(experience))
+                {
+                    needsReview = true;
+                    job.Evidence.Add(String.IsNullOrWhiteSpace(job.Experience)
+                        ? "未读取到工作经验要求，需核实"
+                        : "工作经验要求无法归类，需核实：" + job.Experience);
+                }
+                else if (!experienceFilters.Contains(experience))
+                {
+                    Exclude(job, "工作经验不符合所选条件",
+                        "页面要求 " + job.Experience + "，已选 " + String.Join("、", experienceFilters));
+                    return;
+                }
+                else
+                {
+                    job.Evidence.Add("工作经验符合所选条件：" + job.Experience);
+                }
+            }
+
             if (ContainsAny(allText, "劳务外包", "第三方签约", "外包驻场"))
             {
                 needsReview = true;
@@ -175,6 +203,32 @@ namespace Tool17
 
             job.Decision = needsReview ? "review" : "recommend";
             if (!needsReview) job.Evidence.Add("城市、薪资范围、相关职责和详情均有页面证据");
+        }
+
+        private static string NormalizeExperience(string text)
+        {
+            string experience = Regex.Replace(text ?? String.Empty, @"\s+", String.Empty).Replace('／', '/');
+            switch (experience)
+            {
+                case "工作经验不限":
+                case "无需经验":
+                case "无需工作经验":
+                case "无经验要求":
+                    return "经验不限";
+                case "应届":
+                case "应届生":
+                case "应届毕业生":
+                case "在校":
+                case "在校生":
+                    return "在校/应届";
+                case "1年以下":
+                    return "1年以内";
+                case "10年及以上":
+                case "10年+":
+                    return "10年以上";
+                default:
+                    return Regex.Replace(experience, "[－–—~～至到]", "-");
+            }
         }
 
         public static string FindTrainingLeadEvidence(string text)

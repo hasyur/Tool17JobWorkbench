@@ -35,6 +35,7 @@ namespace Tool17
         private TextBox _cityCodeBox;
         private NumericUpDown _salaryMinBox;
         private NumericUpDown _salaryMaxBox;
+        private readonly List<CheckBox> _experienceBoxes = new List<CheckBox>();
         private CheckBox _autoSyncBox;
         private NumericUpDown _intervalBox;
         private TextBox _browserAddress;
@@ -276,6 +277,7 @@ namespace Tool17
             salaryLabel.Dock = DockStyle.Fill;
             salaryLabel.TextAlign = ContentAlignment.MiddleLeft;
             grid.Controls.Add(salaryLabel, 0, grid.RowCount++);
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             FlowLayoutPanel salaryFlow = new FlowLayoutPanel();
             salaryFlow.AutoSize = true;
             salaryFlow.Dock = DockStyle.Fill;
@@ -286,6 +288,24 @@ namespace Tool17
             salaryFlow.Controls.Add(_salaryMaxBox);
             salaryFlow.Controls.Add(new Label { Text = "按页面薪资范围与目标有重叠即可进入候选；薪资始终是招聘页面标注值。", AutoSize = true, ForeColor = Color.FromArgb(95, 107, 125), Padding = new Padding(8, 6, 0, 0) });
             grid.Controls.Add(salaryFlow, 1, grid.RowCount - 1);
+
+            int experienceRow = grid.RowCount++;
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(new Label { Text = "工作经验", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, experienceRow);
+            FlowLayoutPanel experienceFlow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+            foreach (string option in JobRules.ExperienceOptions)
+            {
+                CheckBox box = new CheckBox { Text = option, AutoSize = true, Margin = new Padding(0, 5, 12, 5) };
+                _experienceBoxes.Add(box);
+                experienceFlow.Controls.Add(box);
+            }
+            grid.Controls.Add(experienceFlow, 1, experienceRow);
+            AddControlRow(grid, new Label
+            {
+                Text = "可多选，留空时保留所有经验年限。",
+                ForeColor = Color.FromArgb(95, 107, 125),
+                AutoSize = true
+            });
 
             AddSettingHeader(grid, "自动更新");
             _autoSyncBox = new CheckBox { Text = "程序运行期间自动更新", AutoSize = true };
@@ -379,6 +399,7 @@ namespace Tool17
             AddColumn(grid, "TitleText", "职位", 210, 28);
             AddColumn(grid, "CompanyText", "公司", 160, 19);
             AddColumn(grid, "SalaryDisplay", "页面薪资", 110, 12);
+            AddColumn(grid, "ExperienceDisplay", "工作经验", 90, 10);
             AddColumn(grid, "LocationDisplay", "地点", 140, 16);
             AddColumn(grid, "DecisionDisplay", "筛选结果", 110, 12);
             AddColumn(grid, "DuplicateText", "同岗", 84, 8);
@@ -449,6 +470,8 @@ namespace Tool17
             _cityCodeBox.Text = settings.CityCode ?? "101230200";
             _salaryMinBox.Value = Math.Min(_salaryMinBox.Maximum, Math.Max(_salaryMinBox.Minimum, settings.SalaryMinK));
             _salaryMaxBox.Value = Math.Min(_salaryMaxBox.Maximum, Math.Max(_salaryMaxBox.Minimum, settings.SalaryMaxK));
+            foreach (CheckBox box in _experienceBoxes)
+                box.Checked = settings.ExperienceFilters != null && settings.ExperienceFilters.Contains(box.Text);
             _autoSyncBox.Checked = settings.AutoSync;
             _intervalBox.Value = Math.Min(_intervalBox.Maximum, Math.Max(_intervalBox.Minimum, settings.SyncIntervalHours));
         }
@@ -569,6 +592,7 @@ namespace Tool17
                 lines.Add("职位：" + (job.Title ?? "未读取"));
                 lines.Add("公司：" + (job.Company ?? "未读取"));
                 lines.Add("页面薪资：" + FormatSalary(job.SalaryText));
+                lines.Add("工作经验：" + FormatExperience(job.Experience));
                 lines.Add("地点：" + (String.IsNullOrWhiteSpace(job.LocationText) ? job.City ?? "未读取" : job.LocationText));
                 lines.Add("结论：" + DecisionLabel(job.Decision) + "　处理状态：" + DispositionLabel(job.Disposition));
                 lines.Add("首次观察：" + FormatChinaTime(job.FirstObservedUtc) + "　最近观察：" + FormatChinaTime(job.LastSeenUtc));
@@ -711,6 +735,7 @@ namespace Tool17
             settings.CityCode = _cityCodeBox.Text.Trim();
             settings.SalaryMinK = (int)_salaryMinBox.Value;
             settings.SalaryMaxK = (int)_salaryMaxBox.Value;
+            settings.ExperienceFilters = _experienceBoxes.Where(box => box.Checked).Select(box => box.Text).ToList();
             settings.AutoSync = _autoSyncBox.Checked;
             settings.SyncIntervalHours = (int)_intervalBox.Value;
             _store.Data.Settings = settings;
@@ -777,6 +802,11 @@ namespace Tool17
             return JobRules.FormatSalaryForComparison(salary);
         }
 
+        private static string FormatExperience(string experience)
+        {
+            return String.IsNullOrWhiteSpace(experience) ? "未读取" : experience;
+        }
+
         private static IEnumerable<string> AllUrls(JobRecord job)
         {
             List<string> urls = new List<string>();
@@ -816,6 +846,7 @@ namespace Tool17
             public string TitleText { get; private set; }
             public string CompanyText { get; private set; }
             public string SalaryDisplay { get; private set; }
+            public string ExperienceDisplay { get; private set; }
             public string LocationDisplay { get; private set; }
             public string DecisionDisplay { get; private set; }
             public string DuplicateText { get; private set; }
@@ -835,6 +866,7 @@ namespace Tool17
                 TitleText = Primary.Title ?? "标题未读取";
                 CompanyText = Primary.Company ?? "公司未读取";
                 SalaryDisplay = FormatSalary(Primary.SalaryText);
+                ExperienceDisplay = FormatExperience(Primary.Experience);
                 LocationDisplay = String.IsNullOrWhiteSpace(Primary.LocationText) ? Primary.City ?? "地点未读取" : Primary.LocationText;
                 DecisionDisplay = Primary.Decision == "recommend" ? "符合条件" : Primary.Decision == "exclude" ? "已排除" : "待核实";
                 DuplicateText = members.Count > 1 ? "疑似重复 ×" + members.Count : String.Empty;

@@ -39,6 +39,7 @@ namespace Tool17
         [DataMember(Order = 5)] public int SalaryMaxK { get; set; }
         [DataMember(Order = 6)] public bool AutoSync { get; set; }
         [DataMember(Order = 7)] public int SyncIntervalHours { get; set; }
+        [DataMember(Order = 8)] public List<string> ExperienceFilters { get; set; }
 
         public static UserSettings CreateDefault()
         {
@@ -50,7 +51,8 @@ namespace Tool17
                 SalaryMinK = 8,
                 SalaryMaxK = 12,
                 AutoSync = true,
-                SyncIntervalHours = 12
+                SyncIntervalHours = 12,
+                ExperienceFilters = new List<string>()
             };
         }
     }
