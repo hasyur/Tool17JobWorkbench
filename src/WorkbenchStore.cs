@@ -52,6 +52,20 @@ namespace Tool17
                     store.WriteBlocked = true;
                     store.LoadError = "无法读取或备份已有本地数据，本次禁用保存以保护原文件：" + backupError.Message;
                 }
+                return store;
+            }
+
+            bool reparsed = false;
+            foreach (JobRecord job in store.Data.Jobs)
+            {
+                if (job == null || !JobRules.NormalizeStoredSalary(job)) continue;
+                JobRules.Evaluate(job, store.Data.Settings);
+                reparsed = true;
+            }
+            if (reparsed)
+            {
+                try { store.Save(); }
+                catch (Exception ex) { store.LoadError = "已重新筛选本地薪资，保存失败：" + ex.Message; }
             }
             return store;
         }

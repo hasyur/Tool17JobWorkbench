@@ -506,7 +506,7 @@ namespace Tool17
         {
             string value = CleanField(text);
             if (value == "元" || value == "K" || value == "登录查看" || value == "登录后查看") return String.Empty;
-            return value;
+            return JobRules.NormalizeSalaryText(value);
         }
 
         private static bool IsSalaryPlaceholder(string text)

@@ -11,9 +11,12 @@ namespace Tool17
         private static readonly Regex SalaryRange = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w)?\\s*[-~至到]\\s*(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex NumericSalary = new Regex("(?<!\\d)(\\d{4,6})\\s*元?", RegexOptions.CultureInvariant);
         private static readonly Regex FixedPay = new Regex("(?:无责底薪|底薪|固定薪资|固定工资|保底薪资|保底工资)[^\\d]{0,12}(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex BossSalaryDigits = new Regex("[\uE031-\uE03A]");
+        private static readonly Regex PrivateUseCharacters = new Regex("[\uE000-\uF8FF]");
 
         public static void Evaluate(JobRecord job, UserSettings settings)
         {
+            NormalizeStoredSalary(job);
             if (job.Evidence == null) job.Evidence = new List<string>();
             job.Evidence.Clear();
             job.SalaryMinK = null;
@@ -71,10 +74,10 @@ namespace Tool17
                 needsReview = true;
                 job.Evidence.Add("薪资未显示，不能判断是否落在目标范围内");
             }
-            else if (ContainsAny(job.SalaryText, "/天", "元/天", "日薪", "按天"))
+            else if (IsNonMonthlySalary(job.SalaryText))
             {
                 needsReview = true;
-                job.Evidence.Add("薪资按日计，不能直接与月薪目标比较：" + job.SalaryText);
+                job.Evidence.Add("薪资按日或按小时计，需与月薪目标分开核实：" + job.SalaryText);
             }
             else
             {
@@ -219,7 +222,8 @@ namespace Tool17
             minimum = 0;
             maximum = 0;
             if (String.IsNullOrWhiteSpace(text)) return false;
-            if (ContainsAny(text, "/天", "元/天", "日薪", "按天")) return false;
+            text = NormalizeSalaryText(text);
+            if (PrivateUseCharacters.IsMatch(text) || IsNonMonthlySalary(text)) return false;
             Match match = SalaryRange.Match(text);
             if (match.Success)
             {
@@ -248,6 +252,32 @@ namespace Tool17
                 }
             }
             return false;
+        }
+
+        public static string NormalizeSalaryText(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return text;
+            // BOSS salary cards use U+E031 through U+E03A to display 0 through 9.
+            return BossSalaryDigits.Replace(text, match => ((char)('0' + match.Value[0] - '\uE031')).ToString());
+        }
+
+        public static bool NormalizeStoredSalary(JobRecord job)
+        {
+            string salary = NormalizeSalaryText(job.SalaryText);
+            string listing = NormalizeSalaryText(job.ListingSalaryText);
+            string detail = NormalizeSalaryText(job.DetailSalaryText);
+            if (salary == job.SalaryText && listing == job.ListingSalaryText && detail == job.DetailSalaryText)
+                return false;
+
+            job.SalaryText = salary;
+            job.ListingSalaryText = listing;
+            job.DetailSalaryText = detail;
+            return true;
+        }
+
+        private static bool IsNonMonthlySalary(string text)
+        {
+            return ContainsAny(text, "/天", "/日", "日薪", "按天", "/时", "/小时", "时薪", "按小时");
         }
 
         public static bool IsSalaryPlaceholder(string text)
