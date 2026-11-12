@@ -1,0 +1,504 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
+
+namespace Tool17
+{
+    public static class JobRules
+    {
+        private static readonly Regex SalaryRange = new Regex("(?<!\\d)(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w)?\\s*[-~至到]\\s*(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex NumericSalary = new Regex("(?<!\\d)(\\d{4,6})\\s*元?", RegexOptions.CultureInvariant);
+        private static readonly Regex FixedPay = new Regex("(?:无责底薪|底薪|固定薪资|固定工资|保底薪资|保底工资)[^\\d]{0,12}(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        public static void Evaluate(JobRecord job, UserSettings settings)
+        {
+            if (job.Evidence == null) job.Evidence = new List<string>();
+            job.Evidence.Clear();
+            job.SalaryMinK = null;
+            job.SalaryMaxK = null;
+
+            if (String.IsNullOrWhiteSpace(job.Title)) job.Evidence.Add("职位标题未读取到");
+            if (String.IsNullOrWhiteSpace(job.Company)) job.Evidence.Add("公司名称未读取到");
+
+            string allText = String.Join(" ", new[] { job.Title, job.Company, job.SalaryText, job.City, job.LocationText, job.Description }.Where(x => !String.IsNullOrWhiteSpace(x)));
+            string detail = job.Description ?? String.Empty;
+            string title = job.Title ?? String.Empty;
+
+            string trainingEvidence = FindTrainingLeadEvidence(allText);
+            if (trainingEvidence != null)
+            {
+                Exclude(job, "培训引流/招生销售", trainingEvidence);
+                return;
+            }
+
+            Match dispatch = Regex.Match(allText, "劳务派遣|人事派遣", RegexOptions.IgnoreCase);
+            if (dispatch.Success && !IsNegated(allText, dispatch.Index))
+            {
+                Exclude(job, "明确标注劳务派遣", ExtractContext(allText, dispatch.Value));
+                return;
+            }
+
+            string salesMismatch = FindSalesRoleConflict(title, detail);
+            if (salesMismatch == null) salesMismatch = FindOperationalSalesMismatch(title, detail);
+            if (salesMismatch != null)
+            {
+                Exclude(job, "职位标题与实际职责明显不符", salesMismatch);
+                return;
+            }
+
+            bool relevant = HasAiEvidence(title, detail, settings == null ? null : settings.SearchTerms);
+            bool needsReview = false;
+            if (!relevant)
+            {
+                if ("read".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase))
+                {
+                    Exclude(job, "完整职位详情未发现 Agent/AI 应用开发职责证据", "职位详情正文未找到 Agent、智能体、大模型或 AI 应用开发相关内容");
+                    return;
+                }
+                needsReview = true;
+                job.Evidence.Add("列表卡片未展示 Agent/AI 应用职责；详情尚未核验，暂不据此排除");
+            }
+
+            if (relevant && !HasApplicationDuties(title, detail, settings == null ? null : settings.SearchTerms))
+            {
+                needsReview = true;
+                job.Evidence.Add("目前只有 AI/Agent 标签或泛化提及，详情没有明确展示应用开发、模型集成、RAG、工作流或智能体职责");
+            }
+            if (String.IsNullOrWhiteSpace(job.SalaryText) || IsSalaryPlaceholder(job.SalaryText))
+            {
+                needsReview = true;
+                job.Evidence.Add("薪资未显示，不能判断是否落在目标范围内");
+            }
+            else if (ContainsAny(job.SalaryText, "/天", "元/天", "日薪", "按天"))
+            {
+                needsReview = true;
+                job.Evidence.Add("薪资按日计，不能直接与月薪目标比较：" + job.SalaryText);
+            }
+            else
+            {
+                double min;
+                double max;
+                if (!TryParseMonthlySalaryK(job.SalaryText, out min, out max))
+                {
+                    needsReview = true;
+                    job.Evidence.Add("薪资格式无法可靠解析：" + job.SalaryText);
+                }
+                else
+                {
+                    job.SalaryMinK = (int)Math.Round(min, MidpointRounding.AwayFromZero);
+                    job.SalaryMaxK = (int)Math.Round(max, MidpointRounding.AwayFromZero);
+                    int targetMin = settings == null ? 8 : settings.SalaryMinK;
+                    int targetMax = settings == null ? 12 : settings.SalaryMaxK;
+                    if (max < targetMin || min > targetMax)
+                    {
+                        Exclude(job, "薪資範圍與目標不重疊", "页面标注 " + job.SalaryText + "；目标为 " + targetMin + "–" + targetMax + "K/月");
+                        return;
+                    }
+                    job.Evidence.Add("页面标注薪资：" + job.SalaryText + "（按范围重叠匹配目标）");
+
+                    double detailMinimum;
+                    double detailMaximum;
+                    if (!String.IsNullOrWhiteSpace(job.ListingSalaryText) && !String.IsNullOrWhiteSpace(job.DetailSalaryText) &&
+                        TryParseMonthlySalaryK(job.ListingSalaryText, out min, out max) &&
+                        TryParseMonthlySalaryK(job.DetailSalaryText, out detailMinimum, out detailMaximum) &&
+                        (Math.Abs(min - detailMinimum) > 0.01 || Math.Abs(max - detailMaximum) > 0.01))
+                    {
+                        needsReview = true;
+                        job.Evidence.Add("页面薪资前后不一致：职位卡写“" + job.ListingSalaryText + "”，详情页写“" + job.DetailSalaryText + "”");
+                    }
+
+                    Match fixedPay = FixedPay.Match(detail);
+                    if (fixedPay.Success)
+                    {
+                        double fixedK = ConvertPayToK(fixedPay.Groups[1].Value, fixedPay.Groups[2].Value);
+                        if (fixedK < targetMin && max >= targetMin)
+                        {
+                            needsReview = true;
+                            job.Evidence.Add("薪资口径待核实：职位卡写 " + job.SalaryText + "，职责说明写“" + ExtractContext(detail, fixedPay.Value) + "”");
+                        }
+                    }
+                }
+            }
+
+            string location = String.Join(" ", new[] { job.City, job.LocationText }.Where(x => !String.IsNullOrWhiteSpace(x)));
+            if (String.IsNullOrWhiteSpace(location))
+            {
+                needsReview = true;
+                job.Evidence.Add("工作地点未读取到");
+            }
+            else if (!location.Contains(settings == null ? "厦门" : settings.City))
+            {
+                if (ContainsAny(location, "远程", "居家办公"))
+                {
+                    needsReview = true;
+                    job.Evidence.Add("地点注明远程，需确认与厦门求职范围是否匹配：" + location);
+                }
+                else if (ContainsAny(location, "福州", "泉州", "漳州", "莆田", "龙岩", "三明", "南平", "宁德"))
+                {
+                    Exclude(job, "工作地点不在目标城市", location);
+                    return;
+                }
+                else
+                {
+                    needsReview = true;
+                    job.Evidence.Add("地点信息不足，无法确认是否在目标城市：" + location);
+                }
+            }
+
+            if (ContainsAny(allText, "劳务外包", "第三方签约", "外包驻场"))
+            {
+                needsReview = true;
+                job.Evidence.Add("用工关系需核实：" + ExtractContext(allText, FindFirst(allText, "劳务外包", "第三方签约", "外包驻场")));
+            }
+
+            if (!"read".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase) && !"inline".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase))
+            {
+                needsReview = true;
+                job.Evidence.Add("尚未读取到职位详情；当前仅按列表卡片预筛");
+            }
+            else if (String.IsNullOrWhiteSpace(detail))
+            {
+                needsReview = true;
+                job.Evidence.Add("职位详情正文为空，无法核验职责和用工方式");
+            }
+
+            if (!String.IsNullOrWhiteSpace(job.PublishDateText) && job.PublishedDateUtc == null)
+                job.Evidence.Add("网站日期文字：“" + job.PublishDateText + "”；未提供可核实的具体发布日期");
+
+            job.Decision = needsReview ? "review" : "recommend";
+            if (!needsReview) job.Evidence.Add("城市、薪资范围、相关职责和详情均有页面证据");
+        }
+
+        public static string FindTrainingLeadEvidence(string text)
+        {
+            if (String.IsNullOrWhiteSpace(text)) return null;
+            string[] direct = { "培训贷", "先学后付", "先培训后就业", "培训费由学员承担", "入职需缴培训费", "报名缴费" };
+            foreach (string term in direct)
+            {
+                int index = text.IndexOf(term, StringComparison.OrdinalIgnoreCase);
+                if (index >= 0 && !IsNegated(text, index)) return ExtractContext(text, term);
+            }
+            if (ContainsAny(text, "课程顾问", "招生顾问", "招生老师", "学员邀约", "课程销售", "培训引流", "教育咨询") &&
+                ContainsAny(text, "引流", "招生", "报名", "学员", "课程销售", "电话邀约", "电话销售"))
+            {
+                string role = FindFirst(text, "课程顾问", "招生顾问", "招生老师", "学员邀约", "课程销售", "培训引流", "教育咨询");
+                if (role != null && IsAssignedRole(text, role)) return ExtractContext(text, role);
+            }
+            return null;
+        }
+
+        public static string FindSalesRoleConflict(string title, string description)
+        {
+            string role = FindFirst(description, "抖音运营专员", "电话销售", "电销专员", "销售顾问", "课程顾问", "招商专员", "商务拓展专员", "客服销售");
+            if (role != null && IsAssignedRole(description, role) && (ContainsAny(title, "AI", "人工智能", "Agent", "智能体", "算法", "研发", "开发", "工程师")))
+                return "标题“" + title + "”与职责中的“" + role + "”冲突；正文：“" + ExtractContext(description, role) + "”";
+            if (role != null && IsAssignedRole(description, role) && ContainsAny(title, "运营", "AI", "智能体", "开发", "工程师") && ContainsAny(description, "销售", "提成", "客户开发", "拉新"))
+                return "标题“" + title + "”与销售职责“" + ExtractContext(description, role) + "”冲突";
+            return null;
+        }
+
+        public static string FindOperationalSalesMismatch(string title, string description)
+        {
+            if (!ContainsAny(title, "运营专员", "运营岗", "运营人员", "运营")) return null;
+            if (IsSalesSupportToolDescription(description)) return null;
+            string[] salesActions = { "陌拜", "拓客", "电话邀约", "电话销售", "签单", "销售业绩", "销售指标", "客户开发", "销售提成", "销售转化", "成交" };
+            int actionCount = salesActions.Count(x => !String.IsNullOrEmpty(description) && description.IndexOf(x, StringComparison.OrdinalIgnoreCase) >= 0);
+            bool explicitResponsibility = ContainsAny(description, "负责", "岗位职责", "工作职责", "工作内容", "主要职责");
+            if (actionCount >= 2 && (explicitResponsibility || actionCount >= 3))
+            {
+                string action = FindFirst(description, salesActions);
+                return "职位标题“" + title + "”带运营职责，但正文集中描述销售拓客/签单工作：“" + ExtractContext(description, action) + "”";
+            }
+            return null;
+        }
+
+        public static bool TryParseMonthlySalaryK(string text, out double minimum, out double maximum)
+        {
+            minimum = 0;
+            maximum = 0;
+            if (String.IsNullOrWhiteSpace(text)) return false;
+            if (ContainsAny(text, "/天", "元/天", "日薪", "按天")) return false;
+            Match match = SalaryRange.Match(text);
+            if (match.Success)
+            {
+                string unit1 = match.Groups[2].Value;
+                string unit2 = match.Groups[4].Value;
+                if (unit1.Length == 0) unit1 = unit2;
+                if (unit2.Length == 0) unit2 = unit1;
+                double first;
+                double second;
+                if (!Double.TryParse(match.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out first)) return false;
+                if (!Double.TryParse(match.Groups[3].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out second)) return false;
+                minimum = ConvertPayToK(first.ToString(CultureInfo.InvariantCulture), unit1);
+                maximum = ConvertPayToK(second.ToString(CultureInfo.InvariantCulture), unit2);
+                if (minimum <= 0 || maximum < minimum) return false;
+                return true;
+            }
+            Match numeric = NumericSalary.Match(text);
+            if (numeric.Success)
+            {
+                double amount;
+                if (Double.TryParse(numeric.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out amount))
+                {
+                    minimum = amount / 1000.0;
+                    maximum = minimum;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool IsSalaryPlaceholder(string text)
+        {
+            if (String.IsNullOrWhiteSpace(text)) return true;
+            string value = text.Trim();
+            return value == "元" || value == "K" || value == "登录查看" || value == "登录后查看";
+        }
+
+        public static string GetStableKey(JobRecord job)
+        {
+            if (!String.IsNullOrWhiteSpace(job.JobId)) return "id:" + job.JobId.Trim().ToLowerInvariant();
+            string id = ExtractJobId(job.Url);
+            if (!String.IsNullOrWhiteSpace(id)) return "id:" + id.ToLowerInvariant();
+            string company = NormalizeIdentity(job.Company);
+            string title = NormalizeIdentity(job.Title);
+            string city = NormalizeIdentity(String.IsNullOrWhiteSpace(job.City) ? job.LocationText : job.City);
+            if (company.Length > 0 && title.Length > 0 && city.Length > 0)
+                return "near:" + company + "|" + title + "|" + city;
+            return "url:" + NormalizeUrl(job.Url);
+        }
+
+        public static string GetNearDuplicateKey(JobRecord job)
+        {
+            if (job == null) return String.Empty;
+            string company = NormalizeIdentity(job.Company);
+            string title = NormalizeIdentity(job.Title);
+            string city = NormalizeIdentity(String.IsNullOrWhiteSpace(job.City) ? job.LocationText : job.City);
+            if (company.Length == 0 || title.Length == 0 || city.Length == 0) return String.Empty;
+            return company + "|" + title + "|" + city;
+        }
+
+        public static int MergeBatch(List<JobRecord> existing, List<JobRecord> batch, DateTime observedUtc, UserSettings settings)
+        {
+            if (existing == null) throw new ArgumentNullException("existing");
+            Dictionary<string, JobRecord> byKey = new Dictionary<string, JobRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (JobRecord oldJob in existing)
+            {
+                if (oldJob == null) continue;
+                if (oldJob.SourceUrls == null) oldJob.SourceUrls = new List<string>();
+                if (oldJob.SearchTerms == null) oldJob.SearchTerms = new List<string>();
+                if (oldJob.Evidence == null) oldJob.Evidence = new List<string>();
+                oldJob.StableKey = GetStableKey(oldJob);
+                if (!byKey.ContainsKey(oldJob.StableKey)) byKey.Add(oldJob.StableKey, oldJob);
+            }
+            int added = 0;
+            foreach (JobRecord incoming in batch ?? new List<JobRecord>())
+            {
+                if (incoming == null) continue;
+                string key = GetStableKey(incoming);
+                JobRecord current;
+                if (byKey.TryGetValue(key, out current))
+                {
+                    MergeFields(current, incoming);
+                    current.LastSeenUtc = observedUtc;
+                    if (!String.IsNullOrWhiteSpace(incoming.Url) && !current.SourceUrls.Any(x => String.Equals(x, incoming.Url, StringComparison.OrdinalIgnoreCase)))
+                        current.SourceUrls.Add(incoming.Url);
+                    AddDistinct(current.SourceUrls, incoming.SourceUrls);
+                    AddDistinct(current.SearchTerms, incoming.SearchTerms);
+                    if (String.IsNullOrWhiteSpace(current.Url) && !String.IsNullOrWhiteSpace(incoming.Url)) current.Url = incoming.Url;
+                }
+                else
+                {
+                    incoming.StableKey = key;
+                    if (incoming.FirstObservedUtc == DateTime.MinValue) incoming.FirstObservedUtc = observedUtc;
+                    incoming.LastSeenUtc = observedUtc;
+                    if (incoming.SourceUrls == null) incoming.SourceUrls = new List<string>();
+                    if (incoming.SearchTerms == null) incoming.SearchTerms = new List<string>();
+                    if (incoming.Evidence == null) incoming.Evidence = new List<string>();
+                    if (incoming.Url != null && !incoming.SourceUrls.Contains(incoming.Url)) incoming.SourceUrls.Add(incoming.Url);
+                    existing.Add(incoming);
+                    byKey.Add(key, incoming);
+                    current = incoming;
+                    added++;
+                }
+                Evaluate(current, settings);
+            }
+            return added;
+        }
+
+        public static bool IsChinaToday(DateTime utc, DateTime nowUtc)
+        {
+            TimeZoneInfo zone;
+            try { zone = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time"); }
+            catch { zone = TimeZoneInfo.Utc; }
+            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone).Date ==
+                   TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc), zone).Date;
+        }
+
+        public static string NormalizeUrl(string url)
+        {
+            if (String.IsNullOrWhiteSpace(url)) return String.Empty;
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return url.Trim().ToLowerInvariant();
+            return (uri.Host + uri.AbsolutePath).TrimEnd('/').ToLowerInvariant();
+        }
+
+        private static void Exclude(JobRecord job, string reason, string evidence)
+        {
+            job.Decision = "exclude";
+            job.Evidence.Add("排除：" + reason);
+            if (!String.IsNullOrWhiteSpace(evidence)) job.Evidence.Add("证据：" + evidence);
+        }
+
+        private static bool HasAiEvidence(string title, string description, List<string> configuredTerms)
+        {
+            string combined = (title ?? String.Empty) + " " + (description ?? String.Empty);
+            return ContainsAny(combined, "AI", "人工智能", "Agent", "智能体", "大模型", "LLM", "RAG", "生成式", "模型应用") ||
+                   (configuredTerms ?? new List<string>()).Any(term => !String.IsNullOrWhiteSpace(term) && combined.IndexOf(term.Trim(), StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool HasApplicationDuties(string title, string description, List<string> configuredTerms)
+        {
+            string combined = (title ?? String.Empty) + " " + (description ?? String.Empty);
+            bool target = ContainsAny(combined, "Agent", "智能体", "RAG", "知识库问答", "大模型应用", "AI应用", "模型接入", "LLM", "工作流", "智能助手");
+            bool action = ContainsAny(description, "开发", "构建", "搭建", "集成", "接入", "编排", "部署", "落地", "实现", "研发", "调用", "设计");
+            if (target && action) return true;
+            bool explicitUserTerm = false;
+            foreach (string term in configuredTerms ?? new List<string>())
+                if (!String.IsNullOrWhiteSpace(term) && title.IndexOf(term.Trim(), StringComparison.OrdinalIgnoreCase) >= 0) explicitUserTerm = true;
+            return explicitUserTerm && target && action;
+        }
+
+        private static bool IsAssignedRole(string text, string role)
+        {
+            if (String.IsNullOrWhiteSpace(text) || String.IsNullOrWhiteSpace(role)) return false;
+            int index = text.IndexOf(role, StringComparison.OrdinalIgnoreCase);
+            if (index < 0) return false;
+            string before = text.Substring(0, index).Trim();
+            if (before.Length == 0) return true;
+            if (Regex.IsMatch(before, "(?:岗位职责|工作职责|职位职责|岗位描述|招聘岗位|招聘职位|工作内容)[：:：\\s\\-—]*$", RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(before, "(?:为|面向|服务于|支持|赋能|帮助|给)\\s*$")) return false;
+            if (Regex.IsMatch(before, "(?:负责|主要负责|工作是|职责是)[^。；;]{0,12}$")) return true;
+            return false;
+        }
+
+        private static bool IsSalesSupportToolDescription(string description)
+        {
+            if (String.IsNullOrWhiteSpace(description)) return false;
+            return Regex.IsMatch(description,
+                "(?:为|面向|服务于|支持|赋能)[^。；;]{0,16}(?:销售人员|销售团队|销售部门|运营人员)[^。；;]{0,12}(?:开发|构建|设计|打造|研发)[^。；;]{0,12}(?:工具|系统|平台|软件)",
+                RegexOptions.IgnoreCase);
+        }
+
+        private static bool IsNegated(string text, int index)
+        {
+            int start = Math.Max(0, index - 10);
+            string before = text.Substring(start, index - start);
+            return Regex.IsMatch(before, "(?:非|不是|不属于|无需|无须|不涉及|不做|拒绝|免除|不提供|无需承担|不收取|不收|免收|免缴|无需缴纳|不需要缴纳)[^。；;，,]{0,5}$", RegexOptions.IgnoreCase);
+        }
+
+        private static bool ContainsCity(string city, string location, string target)
+        {
+            return ((city ?? String.Empty) + " " + (location ?? String.Empty)).IndexOf(target ?? "厦门", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool ContainsAny(string text, params string[] values)
+        {
+            if (String.IsNullOrEmpty(text)) return false;
+            foreach (string value in values)
+                if (!String.IsNullOrEmpty(value) && text.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        private static string FindFirst(string text, params string[] values)
+        {
+            if (String.IsNullOrEmpty(text)) return null;
+            foreach (string value in values)
+                if (!String.IsNullOrEmpty(value) && text.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0) return value;
+            return null;
+        }
+
+        private static string ExtractContext(string text, string token)
+        {
+            if (String.IsNullOrEmpty(text) || String.IsNullOrEmpty(token)) return text ?? String.Empty;
+            int index = text.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            if (index < 0) return token;
+            int start = Math.Max(0, index - 24);
+            int length = Math.Min(text.Length - start, token.Length + 60);
+            string value = text.Substring(start, length).Trim();
+            return value.Length > 120 ? value.Substring(0, 117) + "..." : value;
+        }
+
+        private static string NormalizeIdentity(string text)
+        {
+            return Regex.Replace((text ?? String.Empty).ToLowerInvariant(), "[^\\p{L}\\p{N}]", String.Empty);
+        }
+
+        private static string ExtractJobId(string url)
+        {
+            if (String.IsNullOrWhiteSpace(url)) return null;
+            Match m = Regex.Match(url, "/job_detail/([^/?#]+)", RegexOptions.IgnoreCase);
+            if (!m.Success) return null;
+            return Regex.Replace(m.Groups[1].Value, "\\.html$", String.Empty, RegexOptions.IgnoreCase);
+        }
+
+        private static double ConvertPayToK(string amountText, string unit)
+        {
+            double amount;
+            if (!Double.TryParse(amountText, NumberStyles.Any, CultureInfo.InvariantCulture, out amount)) return 0;
+            if (String.Equals(unit, "万", StringComparison.OrdinalIgnoreCase) || String.Equals(unit, "W", StringComparison.OrdinalIgnoreCase)) return amount * 10.0;
+            if (String.Equals(unit, "千", StringComparison.OrdinalIgnoreCase) || String.Equals(unit, "K", StringComparison.OrdinalIgnoreCase)) return amount;
+            if (String.Equals(unit, "元", StringComparison.OrdinalIgnoreCase)) return amount / 1000.0;
+            return amount >= 1000 ? amount / 1000.0 : amount;
+        }
+
+        private static void AddDistinct(List<string> destination, List<string> source)
+        {
+            if (destination == null) return;
+            foreach (string value in source ?? new List<string>())
+                if (!String.IsNullOrWhiteSpace(value) && !destination.Any(x => String.Equals(x, value, StringComparison.OrdinalIgnoreCase))) destination.Add(value);
+        }
+
+        private static void MergeFields(JobRecord destination, JobRecord source)
+        {
+            if (!String.IsNullOrWhiteSpace(source.Title)) destination.Title = source.Title;
+            if (!String.IsNullOrWhiteSpace(source.Company)) destination.Company = source.Company;
+            if (!String.IsNullOrWhiteSpace(source.ListingSalaryText)) destination.ListingSalaryText = source.ListingSalaryText;
+            if (!String.IsNullOrWhiteSpace(source.DetailSalaryText)) destination.DetailSalaryText = source.DetailSalaryText;
+            if (String.IsNullOrWhiteSpace(source.ListingSalaryText) && String.IsNullOrWhiteSpace(source.DetailSalaryText) &&
+                !String.IsNullOrWhiteSpace(source.SalaryText)) destination.SalaryText = source.SalaryText;
+            if (!String.IsNullOrWhiteSpace(destination.ListingSalaryText)) destination.SalaryText = destination.ListingSalaryText;
+            else if (!String.IsNullOrWhiteSpace(destination.DetailSalaryText)) destination.SalaryText = destination.DetailSalaryText;
+            if (!String.IsNullOrWhiteSpace(source.City)) destination.City = source.City;
+            if (!String.IsNullOrWhiteSpace(source.LocationText)) destination.LocationText = source.LocationText;
+            if (!String.IsNullOrWhiteSpace(source.Experience)) destination.Experience = source.Experience;
+            if (!String.IsNullOrWhiteSpace(source.Education)) destination.Education = source.Education;
+            bool sourceVerified = IsVerifiedDetail(source);
+            bool destinationVerified = IsVerifiedDetail(destination);
+            if (!String.IsNullOrWhiteSpace(source.Description))
+            {
+                if (sourceVerified)
+                {
+                    destination.Description = source.Description;
+                    destination.DetailStatus = source.DetailStatus;
+                }
+                else if (!destinationVerified &&
+                    (String.IsNullOrWhiteSpace(destination.Description) || source.Description.Length > destination.Description.Length))
+                {
+                    destination.Description = source.Description;
+                }
+            }
+            if (!String.IsNullOrWhiteSpace(source.PublishDateText)) destination.PublishDateText = source.PublishDateText;
+            if (source.PublishedDateUtc.HasValue) destination.PublishedDateUtc = source.PublishedDateUtc;
+        }
+
+        private static bool IsVerifiedDetail(JobRecord job)
+        {
+            return job != null && !String.IsNullOrWhiteSpace(job.Description) &&
+                ("read".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase) ||
+                 "inline".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+}

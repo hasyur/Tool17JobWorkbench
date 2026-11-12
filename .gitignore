@@ -1,0 +1,5 @@
+tests/CoreRulesTests.exe
+tests/CoreRulesTests.pdb
+*.tmp
+bin/
+obj/

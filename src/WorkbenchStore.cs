@@ -1,0 +1,75 @@
+using System;
+using System.IO;
+using System.Runtime.Serialization.Json;
+
+namespace Tool17
+{
+    public sealed class WorkbenchStore
+    {
+        private readonly string _filePath;
+        public string LoadError { get; private set; }
+        public bool WriteBlocked { get; private set; }
+        public WorkbenchData Data { get; private set; }
+
+        public WorkbenchStore(string filePath)
+        {
+            _filePath = filePath;
+            Data = WorkbenchData.CreateDefault();
+        }
+
+        public static WorkbenchStore OpenDefault()
+        {
+            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tool17JobWorkbench");
+            return Open(Path.Combine(folder, "workbench.json"));
+        }
+
+        public static WorkbenchStore Open(string filePath)
+        {
+            WorkbenchStore store = new WorkbenchStore(filePath);
+            if (!File.Exists(filePath)) return store;
+            try
+            {
+                DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(WorkbenchData));
+                using (FileStream stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    store.Data = serializer.ReadObject(stream) as WorkbenchData;
+                if (store.Data == null) throw new InvalidDataException("本地数据文件内容为空");
+                if (store.Data.Settings == null) store.Data.Settings = UserSettings.CreateDefault();
+                if (store.Data.Jobs == null) store.Data.Jobs = new System.Collections.Generic.List<JobRecord>();
+                if (store.Data.Settings.SearchTerms == null) store.Data.Settings.SearchTerms = UserSettings.CreateDefault().SearchTerms;
+                store.Data.Version = 1;
+            }
+            catch (Exception ex)
+            {
+                store.Data = WorkbenchData.CreateDefault();
+                string backupPath = filePath + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".bak";
+                try
+                {
+                    File.Copy(filePath, backupPath, false);
+                    store.LoadError = "无法读取已有本地数据；原文件已备份到 " + backupPath + "，错误：" + ex.Message;
+                }
+                catch (Exception backupError)
+                {
+                    store.WriteBlocked = true;
+                    store.LoadError = "无法读取或备份已有本地数据，本次禁用保存以保护原文件：" + backupError.Message;
+                }
+            }
+            return store;
+        }
+
+        public void Save()
+        {
+            if (WriteBlocked) throw new InvalidOperationException("本地数据读取失败且备份未完成，已阻止写入以保护原文件");
+            string directory = Path.GetDirectoryName(_filePath);
+            if (!String.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            string temporaryPath = _filePath + ".tmp";
+            DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(WorkbenchData));
+            using (FileStream stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                serializer.WriteObject(stream, Data);
+                stream.Flush(true);
+            }
+            if (File.Exists(_filePath)) File.Replace(temporaryPath, _filePath, null);
+            else File.Move(temporaryPath, _filePath);
+        }
+    }
+}
