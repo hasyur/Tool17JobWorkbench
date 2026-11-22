@@ -40,6 +40,7 @@ namespace Tool17
         [DataMember(Order = 6)] public bool AutoSync { get; set; }
         [DataMember(Order = 7)] public int SyncIntervalHours { get; set; }
         [DataMember(Order = 8)] public List<string> ExperienceFilters { get; set; }
+        [DataMember(Order = 9)] public List<string> BlockedCompanies { get; set; }
 
         public static UserSettings CreateDefault()
         {
@@ -52,7 +53,8 @@ namespace Tool17
                 SalaryMaxK = 12,
                 AutoSync = true,
                 SyncIntervalHours = 12,
-                ExperienceFilters = new List<string>()
+                ExperienceFilters = new List<string>(),
+                BlockedCompanies = new List<string>()
             };
         }
     }
@@ -86,6 +88,19 @@ namespace Tool17
         [DataMember(Order = 25)] public int? SalaryMaxK { get; set; }
         [DataMember(Order = 26)] public string ListingSalaryText { get; set; }
         [DataMember(Order = 27)] public string DetailSalaryText { get; set; }
+        [DataMember(Order = 28)] public DateTime? LastDetailCheckedUtc { get; set; }
+        [DataMember(Order = 29)] public string Availability { get; set; }
+        [DataMember(Order = 30)] public bool? DetailHadCurrentListing { get; set; }
+        [DataMember(Order = 31)] public string ListingSalaryAtDetailCheck { get; set; }
+        [DataMember(Order = 32)] public string ListingTitleText { get; set; }
+        [DataMember(Order = 33)] public string ListingCompanyText { get; set; }
+        [DataMember(Order = 34)] public string ListingCityText { get; set; }
+        [DataMember(Order = 35)] public string ListingLocationText { get; set; }
+        [DataMember(Order = 36)] public string ListingExperienceText { get; set; }
+        [DataMember(Order = 37)] public string ListingEducationText { get; set; }
+        [DataMember(Order = 38)] public string ListingSummaryText { get; set; }
+        [DataMember(Order = 39)] public string ListingPublishDateText { get; set; }
+        [IgnoreDataMember] public bool ListingObservedThisSync { get; set; }
 
         public JobRecord()
         {
@@ -105,6 +120,10 @@ namespace Tool17
         [DataMember(Name = "message")] public string Message { get; set; }
         [DataMember(Name = "jobs")] public List<CapturedJob> Jobs { get; set; }
         [DataMember(Name = "pageType")] public string PageType { get; set; }
+        [DataMember(Name = "pageUrl")] public string PageUrl { get; set; }
+        [DataMember(Name = "nextPageUrl")] public string NextPageUrl { get; set; }
+        [DataMember(Name = "canClickNextPage")] public bool CanClickNextPage { get; set; }
+        [DataMember(Name = "availability")] public string Availability { get; set; }
     }
 
     [DataContract]
@@ -121,5 +140,6 @@ namespace Tool17
         [DataMember(Name = "url")] public string Url { get; set; }
         [DataMember(Name = "description")] public string Description { get; set; }
         [DataMember(Name = "publishDateText")] public string PublishDateText { get; set; }
+        [DataMember(Name = "availability")] public string Availability { get; set; }
     }
 }

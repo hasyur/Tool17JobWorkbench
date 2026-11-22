@@ -30,7 +30,9 @@ namespace Tool17
         private Button _skipButton;
         private Button _undoButton;
         private Button _openJobButton;
+        private Button _blockCompanyButton;
         private TextBox _termsBox;
+        private TextBox _blockedCompaniesBox;
         private TextBox _cityBox;
         private TextBox _cityCodeBox;
         private NumericUpDown _salaryMinBox;
@@ -186,6 +188,7 @@ namespace Tool17
             AddJobTab("recommend", "推荐");
             AddJobTab("review", "待核实");
             AddJobTab("exclude", "已排除");
+            AddJobTab("offline", "已下线");
             AddJobTab("reviewed", "已复核");
             AddJobTab("contacted", "已联系");
             AddJobTab("skipped", "已跳过");
@@ -213,6 +216,9 @@ namespace Tool17
             _undoButton.Click += delegate { SetDisposition("none"); };
             _openJobButton = MakeActionButton("打开原职位", Color.FromArgb(27, 42, 67));
             _openJobButton.Click += delegate { OpenSelectedJob(); };
+            _blockCompanyButton = MakeActionButton("屏蔽公司", Color.FromArgb(139, 83, 55));
+            _blockCompanyButton.Width = 124;
+            _blockCompanyButton.Click += delegate { ToggleSelectedCompanyBlock(); };
             _countsLabel = new Label();
             _countsLabel.TextAlign = ContentAlignment.MiddleLeft;
             _countsLabel.ForeColor = Color.FromArgb(75, 91, 112);
@@ -225,6 +231,7 @@ namespace Tool17
             actions.Controls.Add(_skipButton);
             actions.Controls.Add(_undoButton);
             actions.Controls.Add(_openJobButton);
+            actions.Controls.Add(_blockCompanyButton);
             actions.Controls.Add(_countsLabel);
             return actions;
         }
@@ -307,6 +314,19 @@ namespace Tool17
                 AutoSize = true
             });
 
+            AddSettingHeader(grid, "公司屏蔽");
+            AddSettingRow(grid, "屏蔽公司全名（每行一个）", out _blockedCompaniesBox);
+            _blockedCompaniesBox.Multiline = true;
+            _blockedCompaniesBox.Height = 92;
+            _blockedCompaniesBox.ScrollBars = ScrollBars.Vertical;
+            _blockedCompaniesBox.AcceptsReturn = true;
+            AddControlRow(grid, new Label
+            {
+                Text = "屏蔽名单按公司全名等值匹配；也可在职位上直接添加或解除。保存后会立即重筛现有职位。",
+                ForeColor = Color.FromArgb(95, 107, 125),
+                AutoSize = true
+            });
+
             AddSettingHeader(grid, "自动更新");
             _autoSyncBox = new CheckBox { Text = "程序运行期间自动更新", AutoSize = true };
             AddControlRow(grid, _autoSyncBox);
@@ -321,7 +341,7 @@ namespace Tool17
             Label explanation = new Label();
             explanation.AutoSize = true;
             explanation.MaximumSize = new Size(950, 0);
-            explanation.Text = "工作台通过内置 BOSS 网页读取已显示的招聘卡片，并按顺序搜索每个方向。每轮最多打开 5 个候选职位详情。不会自动投递、发起沟通或绕过登录/验证；遇到验证会停止并保留上次结果。缺失薪资、职位详情或具体发布日期时会明确标为待核实。数据保存在本机用户目录。";
+            explanation.Text = "工作台通过内置 BOSS 网页读取已显示的招聘卡片，并跟随页面可识别的分页。新岗位和未读详情会优先核验；变化旧岗当轮复查，其余满 7 天的旧岗每轮最多复查 5 个。不会自动投递、发起沟通或绕过登录/验证；遇到验证会停止并保留上次结果。数据保存在本机用户目录。";
             explanation.ForeColor = Color.FromArgb(69, 84, 105);
             AddControlRow(grid, explanation);
             Button save = new Button { Text = "保存搜索设置", Width = 148, Height = 40, BackColor = Color.FromArgb(36, 137, 95), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
@@ -401,6 +421,8 @@ namespace Tool17
             AddColumn(grid, "SalaryDisplay", "页面薪资", 110, 12);
             AddColumn(grid, "ExperienceDisplay", "工作经验", 90, 10);
             AddColumn(grid, "LocationDisplay", "地点", 140, 16);
+            AddColumn(grid, "AvailabilityDisplay", "招聘状态", 94, 10);
+            AddColumn(grid, "LastCheckDisplay", "最近详情核验", 126, 14);
             AddColumn(grid, "DecisionDisplay", "筛选结果", 110, 12);
             AddColumn(grid, "DuplicateText", "同岗", 84, 8);
             grid.SelectionChanged += delegate { if (_jobTabs.SelectedTab == page) ShowSelectedEntry(); };
@@ -472,6 +494,8 @@ namespace Tool17
             _salaryMaxBox.Value = Math.Min(_salaryMaxBox.Maximum, Math.Max(_salaryMaxBox.Minimum, settings.SalaryMaxK));
             foreach (CheckBox box in _experienceBoxes)
                 box.Checked = settings.ExperienceFilters != null && settings.ExperienceFilters.Contains(box.Text);
+            if (_blockedCompaniesBox != null)
+                _blockedCompaniesBox.Text = String.Join(Environment.NewLine, JobRules.CleanBlockedCompanies(settings.BlockedCompanies));
             _autoSyncBox.Checked = settings.AutoSync;
             _intervalBox.Value = Math.Min(_intervalBox.Maximum, Math.Max(_intervalBox.Minimum, settings.SyncIntervalHours));
         }
@@ -490,7 +514,7 @@ namespace Tool17
             foreach (JobRecord job in records)
             {
                 string near = JobRules.GetNearDuplicateKey(job);
-                string groupKey = String.IsNullOrEmpty(near) ? "single:" + JobRules.GetStableKey(job) : job.Decision + "|" + job.Disposition + "|" + near;
+                string groupKey = String.IsNullOrEmpty(near) ? "single:" + JobRules.GetStableKey(job) : job.Availability + "|" + job.Decision + "|" + job.Disposition + "|" + near;
                 List<JobRecord> group;
                 if (!groups.TryGetValue(groupKey, out group))
                 {
@@ -525,10 +549,11 @@ namespace Tool17
         {
             string decision = job.Decision ?? "review";
             string disposition = job.Disposition ?? "none";
+            if (filter == "offline") return "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
             if (filter == "today") return decision == "recommend" && disposition == "none" && JobRules.IsChinaToday(GetCanonicalFirstSeen(job), DateTime.UtcNow);
             if (filter == "recommend") return decision == "recommend" && disposition == "none";
             if (filter == "review") return decision == "review" && disposition == "none";
-            if (filter == "exclude") return decision == "exclude" && disposition == "none";
+            if (filter == "exclude") return decision == "exclude" && disposition == "none" && !"offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
             if (filter == "reviewed") return disposition == "reviewed";
             if (filter == "contacted") return disposition == "contacted";
             if (filter == "skipped") return disposition == "skipped";
@@ -541,6 +566,7 @@ namespace Tool17
             if (filter == "recommend") return "推荐";
             if (filter == "review") return "待核实";
             if (filter == "exclude") return "已排除";
+            if (filter == "offline") return "已下线";
             if (filter == "reviewed") return "已复核";
             if (filter == "contacted") return "已联系";
             if (filter == "skipped") return "已跳过";
@@ -577,6 +603,7 @@ namespace Tool17
             _skipButton.Enabled = _selectedEntry != null;
             _undoButton.Enabled = _selectedEntry != null && _selectedEntry.Members.Any(x => (x.Disposition ?? "none") != "none");
             _openJobButton.Enabled = _selectedEntry != null && !String.IsNullOrWhiteSpace(_selectedEntry.Primary.Url);
+            UpdateCompanyBlockButton();
             if (_selectedEntry == null)
             {
                 _detailsBox.Text = filter == "today"
@@ -594,8 +621,11 @@ namespace Tool17
                 lines.Add("页面薪资：" + FormatSalary(job.SalaryText));
                 lines.Add("工作经验：" + FormatExperience(job.Experience));
                 lines.Add("地点：" + (String.IsNullOrWhiteSpace(job.LocationText) ? job.City ?? "未读取" : job.LocationText));
-                lines.Add("结论：" + DecisionLabel(job.Decision) + "　处理状态：" + DispositionLabel(job.Disposition));
+                lines.Add("结论：" + DecisionLabel(job) + "　处理状态：" + DispositionLabel(job.Disposition));
                 lines.Add("首次观察：" + FormatChinaTime(job.FirstObservedUtc) + "　最近观察：" + FormatChinaTime(job.LastSeenUtc));
+                DateTime? lastDetailCheck = JobRules.GetEffectiveDetailCheckUtc(job);
+                lines.Add("招聘状态：" + AvailabilityLabel(job.Availability));
+                lines.Add("最近详情核验：" + (lastDetailCheck.HasValue ? FormatChinaTime(lastDetailCheck.Value) : "未记录；旧数据待首次复查"));
                 lines.Add("发布日期：" + (job.PublishedDateUtc.HasValue ? FormatChinaDate(job.PublishedDateUtc.Value) : "未读取到可核实的具体日期") +
                     (String.IsNullOrWhiteSpace(job.PublishDateText) ? String.Empty : "（页面文字：" + job.PublishDateText + "）"));
                 lines.Add("详情状态：" + (job.DetailStatus == "read" ? "已读取" : job.DetailStatus == "inline" ? "列表含职责摘要" : "未读取/不完整"));
@@ -627,6 +657,38 @@ namespace Tool17
             }
             SaveStore("已更新职位处理状态");
             RefreshAllViews();
+        }
+
+        private void ToggleSelectedCompanyBlock()
+        {
+            if (_isSyncing || _selectedEntry == null || _store.Data.Settings == null) return;
+            string company = (_selectedEntry.Primary.Company ?? String.Empty).Trim();
+            string normalized = JobRules.NormalizeCompanyName(company);
+            if (normalized.Length == 0) return;
+            UserSettings settings = _store.Data.Settings;
+            if (settings.BlockedCompanies == null) settings.BlockedCompanies = new List<string>();
+            bool isBlocked = JobRules.IsCompanyBlocked(company, settings.BlockedCompanies);
+            if (isBlocked)
+                settings.BlockedCompanies = settings.BlockedCompanies
+                    .Where(x => JobRules.NormalizeCompanyName(x) != normalized).ToList();
+            else
+                settings.BlockedCompanies.Add(company);
+            settings.BlockedCompanies = JobRules.CleanBlockedCompanies(settings.BlockedCompanies);
+            foreach (JobRecord job in _store.Data.Jobs ?? new List<JobRecord>()) JobRules.Evaluate(job, settings);
+            if (_blockedCompaniesBox != null)
+                _blockedCompaniesBox.Text = String.Join(Environment.NewLine, settings.BlockedCompanies);
+            SaveStore(isBlocked ? "已解除公司屏蔽：" + company : "已屏蔽公司：" + company);
+            RefreshAllViews();
+        }
+
+        private void UpdateCompanyBlockButton()
+        {
+            if (_blockCompanyButton == null) return;
+            string company = _selectedEntry == null ? String.Empty : _selectedEntry.Primary.Company;
+            bool isBlocked = !String.IsNullOrWhiteSpace(company) &&
+                JobRules.IsCompanyBlocked(company, _store.Data.Settings == null ? null : _store.Data.Settings.BlockedCompanies);
+            _blockCompanyButton.Text = isBlocked ? "解除公司屏蔽" : "屏蔽公司";
+            _blockCompanyButton.Enabled = !_isSyncing && !String.IsNullOrWhiteSpace(company);
         }
 
         private void OpenSelectedJob()
@@ -711,6 +773,7 @@ namespace Tool17
 
         private bool SaveSettingsFromFields(bool showToast)
         {
+            if (_isSyncing) return false;
             List<string> terms = (_termsBox.Text ?? String.Empty)
                 .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries)
                 .Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -731,6 +794,8 @@ namespace Tool17
             }
             UserSettings settings = _store.Data.Settings ?? UserSettings.CreateDefault();
             settings.SearchTerms = terms;
+            settings.BlockedCompanies = JobRules.CleanBlockedCompanies((_blockedCompaniesBox.Text ?? String.Empty)
+                .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries));
             settings.City = _cityBox.Text.Trim();
             settings.CityCode = _cityCodeBox.Text.Trim();
             settings.SalaryMinK = (int)_salaryMinBox.Value;
@@ -760,8 +825,10 @@ namespace Tool17
             _isSyncing = syncing;
             _updateButton.Enabled = !syncing;
             _stopButton.Enabled = syncing;
+            if (_settingsPage != null) _settingsPage.Enabled = !syncing;
             if (_browserNavigationPanel != null) _browserNavigationPanel.Enabled = !syncing;
             if (_browserAddress != null) _browserAddress.Enabled = !syncing;
+            UpdateCompanyBlockButton();
         }
 
         private void PersistFailureStatus(string message, bool showDialog)
@@ -780,11 +847,19 @@ namespace Tool17
             RefreshGrid("today");
         }
 
-        private string DecisionLabel(string decision)
+        private string DecisionLabel(JobRecord job)
         {
-            if (decision == "recommend") return "符合条件";
-            if (decision == "exclude") return "已排除";
+            if (job != null && "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase)) return "已下线";
+            if (job != null && job.Decision == "recommend") return "符合条件";
+            if (job != null && job.Decision == "exclude") return "已排除";
             return "待核实";
+        }
+
+        private string AvailabilityLabel(string availability)
+        {
+            if ("offline".Equals(availability, StringComparison.OrdinalIgnoreCase)) return "已下线（页面明确提示）";
+            if ("active".Equals(availability, StringComparison.OrdinalIgnoreCase)) return "招聘中（列表/详情可见）";
+            return "尚未核验";
         }
 
         private string DispositionLabel(string disposition)
@@ -848,6 +923,8 @@ namespace Tool17
             public string SalaryDisplay { get; private set; }
             public string ExperienceDisplay { get; private set; }
             public string LocationDisplay { get; private set; }
+            public string AvailabilityDisplay { get; private set; }
+            public string LastCheckDisplay { get; private set; }
             public string DecisionDisplay { get; private set; }
             public string DuplicateText { get; private set; }
             public bool IsRecommended { get; private set; }
@@ -868,7 +945,12 @@ namespace Tool17
                 SalaryDisplay = FormatSalary(Primary.SalaryText);
                 ExperienceDisplay = FormatExperience(Primary.Experience);
                 LocationDisplay = String.IsNullOrWhiteSpace(Primary.LocationText) ? Primary.City ?? "地点未读取" : Primary.LocationText;
-                DecisionDisplay = Primary.Decision == "recommend" ? "符合条件" : Primary.Decision == "exclude" ? "已排除" : "待核实";
+                AvailabilityDisplay = "offline".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "已下线" :
+                    "active".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "在招可见" : "未核验";
+                DateTime? detailChecked = JobRules.GetEffectiveDetailCheckUtc(Primary);
+                LastCheckDisplay = detailChecked.HasValue ? WorkbenchForm.FormatChinaTime(detailChecked.Value) : "未核验";
+                DecisionDisplay = "offline".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "已下线" :
+                    Primary.Decision == "recommend" ? "符合条件" : Primary.Decision == "exclude" ? "已排除" : "待核实";
                 DuplicateText = members.Count > 1 ? "疑似重复 ×" + members.Count : String.Empty;
                 string query = (Primary.SearchTerms ?? new List<string>()).FirstOrDefault();
                 int order = settings == null || settings.SearchTerms == null ? 0 : settings.SearchTerms.FindIndex(x => String.Equals(x, query, StringComparison.OrdinalIgnoreCase));

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Tool17;
 
 internal static class CoreRulesTests
@@ -39,6 +40,17 @@ internal static class CoreRulesTests
         Run("listing and detail salary disagreement keeps both values", TestListingDetailSalaryConflict);
         Run("new verified shorter JD replaces older longer JD", TestVerifiedJdPrecedence);
         Run("verified JD survives newer list preview", TestVerifiedJdSurvivesPreview);
+        Run("company blocklist matches full names and can be removed without losing disposition", TestCompanyBlocklist);
+        Run("historic detail salary supersedes stale listing salary", TestHistoricDetailSalary);
+        Run("listing/detail salary conflict is kept when both were read together", TestCurrentListingDetailSalaryConflict);
+        Run("reappearing card that conflicts with a prior history detail is rechecked", TestReappearingCardAfterHistoricSalaryChange);
+        Run("detail target plan reads all new and unread jobs, changed jobs, and five oldest due jobs", TestDetailTargetPlan);
+        Run("excluded old jobs recheck on card change while blocked and offline jobs are skipped", TestExcludedOldJobRecheckEligibility);
+        Run("periodic quota fills after blacklist filtering and permits ordinary screening excludes", TestPeriodicEligibilityBeforeLimit);
+        Run("duplicate cards across pages merge into one record", TestPagedCardDeduplication);
+        Run("card snapshots avoid comparing a list summary with a full JD", TestCardSnapshotComparison);
+        Run("offline jobs are excluded and return to active when listed again", TestOfflineAndReappearance);
+        Run("pagination accepts only same BOSS search routes and preserves query intent", TestPaginationValidation);
         Run("same job ID merges while preserving first-seen and disposition", TestSameIdMerge);
         Run("different IDs retain separate records but share suspected group key", TestNearDuplicateKey);
         Run("China date boundary uses local calendar", TestChinaDateBoundary);
@@ -242,6 +254,8 @@ internal static class CoreRulesTests
         JobRecord job = GoodJob("AI应用开发工程师", "负责RAG知识库应用开发", "7-13K");
         job.ListingSalaryText = "7-13K";
         job.DetailSalaryText = "8-12K";
+        job.DetailHadCurrentListing = true;
+        job.ListingSalaryAtDetailCheck = "7-13K";
         JobRules.Evaluate(job, UserSettings.CreateDefault());
         Assert(job.Decision == "review", "different listed and detailed bands should be reviewed even when both overlap the target");
         Assert(ContainsEvidence(job, "职位卡写“7-13K”，详情页写“8-12K”"), "both exact salary sources should be shown");
@@ -272,6 +286,369 @@ internal static class CoreRulesTests
         JobRules.MergeBatch(new List<JobRecord> { oldJob }, new List<JobRecord> { preview }, DateTime.UtcNow, UserSettings.CreateDefault());
         Assert(oldJob.Description == verified, "newer list preview must not overwrite a verified JD");
         Assert(oldJob.DetailStatus == "read", "verified detail status must remain intact");
+    }
+
+    private static void TestCompanyBlocklist()
+    {
+        UserSettings settings = UserSettings.CreateDefault();
+        settings.BlockedCompanies.Add(" 厦门星河有限公司 ");
+        JobRecord job = GoodJob("Agent应用开发工程师", "负责构建RAG知识库并集成大模型。", "8-12K");
+        job.Company = "厦门 星河有限公司";
+        job.Disposition = "contacted";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "exclude" && ContainsEvidence(job, "公司已在屏蔽名单"), "matching normalized full name should be excluded by the user blocklist");
+        Assert(job.Disposition == "contacted", "blocklist filtering must preserve manual disposition");
+
+        settings.BlockedCompanies.Clear();
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend" && job.Disposition == "contacted", "removing the company should restore normal screening without resetting disposition");
+
+        Assert(!JobRules.IsCompanyBlocked("厦门星河集团有限公司", new[] { "厦门星河有限公司" }), "a longer company name must not match a blocked full name");
+        Assert(!JobRules.IsCompanyBlocked("ACME C有限公司", new[] { "ACME C++有限公司" }), "normalization must preserve distinguishing punctuation such as plus signs");
+        Assert(JobRules.IsCompanyBlocked("Acme  C++有限公司", new[] { "ACME C++有限公司" }), "case and whitespace can be normalized for an exact full-name match");
+    }
+
+    private static void TestHistoricDetailSalary()
+    {
+        DateTime now = new DateTime(2026, 11, 22, 4, 0, 0, DateTimeKind.Utc);
+        JobRecord oldJob = GoodJob("Agent应用开发工程师", "负责基于RAG构建知识库应用并集成大模型。", "6-8K");
+        oldJob.JobId = "history-salary";
+        oldJob.ListingSalaryText = "6-8K";
+        oldJob.DetailSalaryText = "6-8K";
+        oldJob.DetailHadCurrentListing = false;
+        oldJob.LastDetailCheckedUtc = now.AddDays(-10);
+        oldJob.Disposition = "contacted";
+        JobRecord refresh = GoodJob(oldJob.Title, oldJob.Description, "10-12K");
+        refresh.JobId = oldJob.JobId;
+        refresh.ListingObservedThisSync = false;
+        refresh.ListingSalaryText = oldJob.ListingSalaryText;
+        refresh.DetailSalaryText = "10-12K";
+        refresh.DetailHadCurrentListing = false;
+        refresh.ListingSalaryAtDetailCheck = String.Empty;
+        refresh.LastDetailCheckedUtc = now;
+        refresh.SalaryText = "10-12K";
+        List<JobRecord> records = new List<JobRecord> { oldJob };
+        JobRules.MergeBatch(records, new List<JobRecord> { refresh }, now, UserSettings.CreateDefault());
+        Assert(oldJob.ListingSalaryText == "6-8K", "historical listing quote can remain as source history");
+        Assert(oldJob.SalaryText == "10-12K", "detail opened from history should use its new salary as the current screening value");
+        Assert(oldJob.Decision == "recommend", "stale listing quote must not create a false card/detail conflict");
+        Assert(oldJob.Disposition == "contacted", "a detail recheck must preserve manual disposition");
+    }
+
+    private static void TestCurrentListingDetailSalaryConflict()
+    {
+        JobRecord current = GoodJob("Agent应用开发工程师", "负责RAG知识库应用开发。", "7-13K");
+        current.ListingSalaryText = "7-13K";
+        current.DetailSalaryText = "8-12K";
+        current.DetailHadCurrentListing = true;
+        current.ListingSalaryAtDetailCheck = "7-13K";
+        JobRules.Evaluate(current, UserSettings.CreateDefault());
+        Assert(current.Decision == "review" && ContainsEvidence(current, "职位卡写“7-13K”，详情页写“8-12K”"), "same-round card and detail disagreement should remain reviewable");
+
+        JobRecord legacy = GoodJob(current.Title, current.Description, "7-13K");
+        legacy.ListingSalaryText = "7-13K";
+        legacy.DetailSalaryText = "8-12K";
+        JobRules.Evaluate(legacy, UserSettings.CreateDefault());
+        Assert(legacy.Decision == "review", "legacy records with both salary sources must retain their previous conflict evidence");
+
+        JobRecord historic = GoodJob(current.Title, current.Description, "8-12K");
+        historic.ListingSalaryText = "7-13K";
+        historic.DetailSalaryText = "8-12K";
+        historic.DetailHadCurrentListing = false;
+        historic.ListingSalaryAtDetailCheck = String.Empty;
+        JobRules.Evaluate(historic, UserSettings.CreateDefault());
+        Assert(historic.Decision == "recommend", "a historical listing/detail mismatch should not be presented as current evidence");
+    }
+
+    private static void TestReappearingCardAfterHistoricSalaryChange()
+    {
+        DateTime now = new DateTime(2026, 11, 22, 4, 0, 0, DateTimeKind.Utc);
+        JobRecord previous = GoodJob("Agent应用开发工程师", "负责开发RAG应用。", "10-12K");
+        previous.JobId = "history-salary-reappears";
+        previous.ListingObservedThisSync = false;
+        previous.ListingSalaryText = "10-12K";
+        previous.ListingTitleText = previous.Title;
+        previous.ListingCompanyText = previous.Company;
+        previous.ListingCityText = previous.City;
+        previous.ListingLocationText = previous.LocationText;
+        previous.ListingExperienceText = previous.Experience;
+        previous.ListingEducationText = previous.Education;
+        previous.ListingSummaryText = "AI应用开发";
+        previous.ListingPublishDateText = previous.PublishDateText;
+        previous.DetailSalaryText = "16K";
+        previous.DetailHadCurrentListing = false;
+        previous.ListingSalaryAtDetailCheck = String.Empty;
+        previous.LastDetailCheckedUtc = now.AddDays(-1);
+
+        JobRecord currentCard = GoodJob(previous.Title, "列表摘要", "10-12K");
+        currentCard.JobId = previous.JobId;
+        currentCard.ListingObservedThisSync = true;
+        currentCard.ListingSalaryText = "10-12K";
+        currentCard.ListingTitleText = previous.ListingTitleText;
+        currentCard.ListingCompanyText = previous.ListingCompanyText;
+        currentCard.ListingCityText = previous.ListingCityText;
+        currentCard.ListingLocationText = previous.ListingLocationText;
+        currentCard.ListingExperienceText = previous.ListingExperienceText;
+        currentCard.ListingEducationText = previous.ListingEducationText;
+        currentCard.ListingSummaryText = previous.ListingSummaryText;
+        currentCard.ListingPublishDateText = previous.ListingPublishDateText;
+
+        Assert(JobRules.HasCardInfoChanged(currentCard, previous), "the reappearing 10K card conflicts with the latest independent 16K detail evidence");
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, UserSettings.CreateDefault());
+        Assert(targets.Count == 1 && targets[0].JobId == previous.JobId,
+            "a reappearing card with unchanged card snapshot must still be refreshed when its salary disagrees with the latest history detail");
+    }
+
+    private static void TestDetailTargetPlan()
+    {
+        DateTime now = new DateTime(2026, 11, 22, 4, 0, 0, DateTimeKind.Utc);
+        List<JobRecord> stored = new List<JobRecord>();
+        for (int i = 0; i < 7; i++)
+        {
+            JobRecord old = GoodJob("Agent应用开发工程师 " + i, "负责构建RAG知识库应用并集成大模型。", "8-12K");
+            old.JobId = "old-" + i;
+            old.Url = "https://www.zhipin.com/job_detail/old-" + i + ".html";
+            old.DetailStatus = "read";
+            old.LastDetailCheckedUtc = now.AddDays(-(10 + i));
+            old.ListingTitleText = old.Title;
+            old.ListingCompanyText = old.Company;
+            old.ListingCityText = old.City;
+            old.ListingLocationText = old.LocationText;
+            old.ListingExperienceText = old.Experience;
+            old.ListingEducationText = old.Education;
+            old.ListingSummaryText = "研发标签";
+            old.ListingPublishDateText = old.PublishDateText;
+            JobRules.Evaluate(old, UserSettings.CreateDefault());
+            stored.Add(old);
+        }
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, 5, UserSettings.CreateDefault());
+        Assert(targets.Count == 5, "at most five periodic old-job refreshes should be selected");
+        Assert(targets[0].JobId == "old-6" && targets[4].JobId == "old-2", "oldest detail checks should be selected first, including jobs absent from search");
+
+        List<JobRecord> visibleOldCards = new List<JobRecord>();
+        foreach (JobRecord old in stored)
+        {
+            JobRecord card = GoodJob(old.Title, "列表摘要", "8-12K");
+            card.JobId = old.JobId;
+            card.Url = old.Url;
+            card.ListingObservedThisSync = true;
+            card.ListingSalaryText = "8-12K";
+            card.ListingTitleText = old.ListingTitleText;
+            card.ListingCompanyText = old.ListingCompanyText;
+            card.ListingCityText = old.ListingCityText;
+            card.ListingLocationText = old.ListingLocationText;
+            card.ListingExperienceText = old.ListingExperienceText;
+            card.ListingEducationText = old.ListingEducationText;
+            card.ListingSummaryText = old.ListingSummaryText;
+            card.ListingPublishDateText = old.ListingPublishDateText;
+            card.DetailStatus = "preview";
+            card.Decision = "recommend";
+            visibleOldCards.Add(card);
+        }
+        List<JobRecord> visiblePeriodic = JobRules.SelectDetailTargets(visibleOldCards, stored, now, 5, UserSettings.CreateDefault());
+        Assert(visiblePeriodic.Count == 5 && visiblePeriodic[0].JobId == "old-6" && visiblePeriodic[4].JobId == "old-2",
+            "periodic priority must sort by stored check times before mapping to current card snapshots");
+
+        List<JobRecord> newJobs = new List<JobRecord>();
+        for (int i = 0; i < 7; i++)
+        {
+            JobRecord fresh = GoodJob("Agent应用开发工程师 新岗 " + i, "负责构建RAG知识库应用并集成大模型。", "8-12K");
+            fresh.JobId = "new-" + i;
+            fresh.Url = "https://www.zhipin.com/job_detail/new-" + i + ".html";
+            fresh.DetailStatus = "preview";
+            fresh.Decision = "review";
+            newJobs.Add(fresh);
+        }
+        Assert(JobRules.SelectDetailTargets(newJobs, new List<JobRecord>(), now, 5, UserSettings.CreateDefault()).Count == 7, "new jobs have no five-detail limit");
+
+        List<JobRecord> unreadOldJobs = new List<JobRecord>();
+        for (int i = 0; i < 6; i++)
+        {
+            JobRecord unread = GoodJob("Agent应用开发工程师 未读 " + i, "列表摘要", "8-12K");
+            unread.JobId = "unread-" + i;
+            unread.Url = "https://www.zhipin.com/job_detail/unread-" + i + ".html";
+            unread.DetailStatus = "preview";
+            unread.Decision = "review";
+            unreadOldJobs.Add(unread);
+        }
+        Assert(JobRules.SelectDetailTargets(new List<JobRecord>(), unreadOldJobs, now, 5, UserSettings.CreateDefault()).Count == 6,
+            "old unread details should be prioritized independently of the periodic five-job limit");
+
+        JobRecord changed = GoodJob("Agent应用开发工程师 0", "预览摘要", "9-12K");
+        changed.JobId = stored[0].JobId;
+        changed.Url = stored[0].Url;
+        changed.ListingObservedThisSync = true;
+        changed.ListingTitleText = stored[0].ListingTitleText;
+        changed.ListingCompanyText = stored[0].ListingCompanyText;
+        changed.ListingCityText = stored[0].ListingCityText;
+        changed.ListingLocationText = stored[0].ListingLocationText;
+        changed.ListingExperienceText = stored[0].ListingExperienceText;
+        changed.ListingEducationText = stored[0].ListingEducationText;
+        changed.ListingSummaryText = stored[0].ListingSummaryText;
+        changed.ListingPublishDateText = stored[0].ListingPublishDateText;
+        changed.ListingSalaryText = "9-12K";
+        changed.Decision = "recommend";
+        List<JobRecord> changedTargets = JobRules.SelectDetailTargets(new List<JobRecord> { changed }, stored, now, 5, UserSettings.CreateDefault());
+        Assert(changedTargets.Count == 6 && changedTargets.Any(x => x.JobId == changed.JobId), "a changed old job is refreshed independently of the five-job periodic quota");
+
+        stored[0].LastDetailCheckedUtc = now.AddDays(-1);
+        JobRecord excludedChanged = GoodJob(stored[0].Title, "列表摘要", "15-20K");
+        excludedChanged.JobId = stored[0].JobId;
+        excludedChanged.Url = stored[0].Url;
+        excludedChanged.Decision = "exclude";
+        excludedChanged.ListingObservedThisSync = true;
+        excludedChanged.ListingSalaryText = "15-20K";
+        excludedChanged.ListingTitleText = stored[0].ListingTitleText;
+        excludedChanged.ListingCompanyText = stored[0].ListingCompanyText;
+        excludedChanged.ListingCityText = stored[0].ListingCityText;
+        excludedChanged.ListingLocationText = stored[0].ListingLocationText;
+        excludedChanged.ListingExperienceText = stored[0].ListingExperienceText;
+        excludedChanged.ListingEducationText = stored[0].ListingEducationText;
+        excludedChanged.ListingSummaryText = stored[0].ListingSummaryText;
+        excludedChanged.ListingPublishDateText = stored[0].ListingPublishDateText;
+        List<JobRecord> excludedChangedTargets = JobRules.SelectDetailTargets(new List<JobRecord> { excludedChanged }, stored, now, 5, UserSettings.CreateDefault());
+        Assert(excludedChangedTargets.Any(x => x.JobId == excludedChanged.JobId), "a salary change to an excluded range must still refresh a previously verified old job");
+    }
+
+    private static void TestExcludedOldJobRecheckEligibility()
+    {
+        DateTime now = new DateTime(2026, 11, 22, 4, 0, 0, DateTimeKind.Utc);
+        JobRecord previous = GoodJob("Agent应用开发工程师", "负责开发RAG应用。", "10-12K");
+        previous.JobId = "excluded-old";
+        previous.LastDetailCheckedUtc = now.AddDays(-1);
+        previous.DetailStatus = "read";
+        previous.ListingSalaryText = "10-12K";
+        previous.ListingTitleText = previous.Title;
+        previous.ListingCompanyText = previous.Company;
+        previous.ListingCityText = previous.City;
+        previous.ListingLocationText = previous.LocationText;
+        previous.ListingExperienceText = previous.Experience;
+        previous.ListingEducationText = previous.Education;
+        previous.ListingSummaryText = "AI应用开发";
+        JobRules.Evaluate(previous, UserSettings.CreateDefault());
+
+        JobRecord currentCard = GoodJob(previous.Title, "列表摘要", "15-20K");
+        currentCard.JobId = previous.JobId;
+        currentCard.Url = previous.Url;
+        currentCard.ListingObservedThisSync = true;
+        currentCard.ListingSalaryText = "15-20K";
+        currentCard.ListingTitleText = previous.ListingTitleText;
+        currentCard.ListingCompanyText = previous.ListingCompanyText;
+        currentCard.ListingCityText = previous.ListingCityText;
+        currentCard.ListingLocationText = previous.ListingLocationText;
+        currentCard.ListingExperienceText = previous.ListingExperienceText;
+        currentCard.ListingEducationText = previous.ListingEducationText;
+        currentCard.ListingSummaryText = previous.ListingSummaryText;
+        currentCard.ListingPublishDateText = previous.ListingPublishDateText;
+        JobRules.Evaluate(currentCard, UserSettings.CreateDefault());
+        Assert(currentCard.Decision == "exclude", "the current card should still be excluded by ordinary salary rules (decision=" + currentCard.Decision + ", salary=" + currentCard.SalaryText + ", evidence=" + String.Join("; ", currentCard.Evidence ?? new List<string>()) + ")");
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, UserSettings.CreateDefault());
+        Assert(targets.Count == 1 && targets[0].JobId == previous.JobId, "old-job change recheck eligibility must not inherit the initial exclude decision");
+
+        UserSettings blockedSettings = UserSettings.CreateDefault();
+        blockedSettings.BlockedCompanies.Add(previous.Company);
+        targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, blockedSettings);
+        Assert(!targets.Any(x => x.JobId == previous.JobId), "an explicitly blacklisted company must remain outside old-job rechecks");
+
+        previous.Availability = "offline";
+        currentCard.Availability = "active";
+        currentCard.SalaryText = "10-12K";
+        currentCard.ListingSalaryText = "10-12K";
+        targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, UserSettings.CreateDefault());
+        Assert(targets.Any(x => x.JobId == previous.JobId), "a closed old job that reappears in the current listing may be rechecked");
+    }
+
+    private static void TestPeriodicEligibilityBeforeLimit()
+    {
+        DateTime now = new DateTime(2026, 11, 22, 4, 0, 0, DateTimeKind.Utc);
+        UserSettings settings = UserSettings.CreateDefault();
+        settings.BlockedCompanies.Add("屏蔽公司有限公司");
+        List<JobRecord> stored = new List<JobRecord>();
+        for (int i = 0; i < 7; i++)
+        {
+            JobRecord old = GoodJob("Agent应用开发工程师 " + i, "负责开发RAG应用。", "15K");
+            old.JobId = "periodic-exclude-" + i;
+            old.Url = "https://www.zhipin.com/job_detail/periodic-exclude-" + i + ".html";
+            old.DetailStatus = "read";
+            old.Decision = "exclude";
+            old.LastDetailCheckedUtc = now.AddDays(-(12 + i));
+            if (i < 2) old.Company = "屏蔽公司有限公司";
+            stored.Add(old);
+        }
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, 5, settings);
+        Assert(targets.Count == 5, "periodic quota should be filled from eligible jobs after filtering blocked companies");
+        Assert(targets.All(x => x.Company != "屏蔽公司有限公司"), "blocked companies must be removed before the five-job quota is applied");
+        Assert(targets.All(x => x.Decision == "exclude"), "a normal screening exclusion must not suppress periodic offline verification");
+    }
+
+    private static void TestCardSnapshotComparison()
+    {
+        JobRecord previous = GoodJob("AI工程师", "完整职责正文：负责开发RAG知识库应用并集成大模型。", "8-12K");
+        previous.JobId = "card-snapshot";
+        previous.DetailStatus = "read";
+        previous.ListingTitleText = "AI工程师";
+        previous.ListingCompanyText = previous.Company;
+        previous.ListingSalaryText = "8-12K";
+        previous.ListingLocationText = "厦门·湖里区";
+        previous.ListingExperienceText = "1-3年";
+        previous.ListingSummaryText = "AI应用开发";
+        JobRecord current = GoodJob("AI工程师", "卡片摘要：AI应用开发", "8–12K");
+        current.JobId = previous.JobId;
+        current.ListingTitleText = "AI工程师";
+        current.ListingCompanyText = current.Company;
+        current.ListingSalaryText = "8–12K";
+        current.ListingLocationText = "厦门·湖里区";
+        current.ListingExperienceText = "1-3年";
+        current.ListingSummaryText = "AI应用开发";
+        Assert(!JobRules.HasCardInfoChanged(current, previous), "same listing snapshots should not be treated as changed because the stored JD is longer");
+        current.ListingExperienceText = "3-5年";
+        Assert(JobRules.HasCardInfoChanged(current, previous), "a visible experience change in the card snapshot should trigger immediate recheck");
+    }
+
+    private static void TestOfflineAndReappearance()
+    {
+        JobRecord job = GoodJob("Agent应用开发工程师", "负责构建RAG知识库应用并集成大模型。", "8-12K");
+        job.Availability = "offline";
+        job.Disposition = "reviewed";
+        JobRules.Evaluate(job, UserSettings.CreateDefault());
+        Assert(job.Decision == "exclude" && ContainsEvidence(job, "已下线"), "explicitly offline jobs must not remain recommendable");
+        Assert(job.Disposition == "reviewed", "offline state must preserve manual disposition");
+
+        JobRecord listed = GoodJob(job.Title, job.Description, job.SalaryText);
+        listed.JobId = job.JobId;
+        listed.Availability = "active";
+        listed.DetailStatus = "read";
+        listed.LastDetailCheckedUtc = DateTime.UtcNow;
+        List<JobRecord> records = new List<JobRecord> { job };
+        JobRules.MergeBatch(records, new List<JobRecord> { listed }, DateTime.UtcNow, UserSettings.CreateDefault());
+        Assert(job.Availability == "active" && job.Decision == "recommend", "a job that reappears in current search results should return to active screening");
+        Assert(job.Disposition == "reviewed", "reappearance must preserve manual disposition");
+    }
+
+    private static void TestPagedCardDeduplication()
+    {
+        DateTime now = DateTime.UtcNow;
+        JobRecord firstPage = GoodJob("Agent应用开发工程师", "列表摘要", "8-12K");
+        firstPage.JobId = "duplicate-across-pages";
+        firstPage.Url = "https://www.zhipin.com/job_detail/duplicate-across-pages.html";
+        JobRecord nextPage = GoodJob("Agent应用开发工程师", "列表摘要", "8-12K");
+        nextPage.JobId = firstPage.JobId;
+        nextPage.Url = "https://m.zhipin.com/job_detail/duplicate-across-pages.html";
+        List<JobRecord> jobs = new List<JobRecord>();
+        int added = JobRules.MergeBatch(jobs, new List<JobRecord> { firstPage, nextPage }, now, UserSettings.CreateDefault());
+        Assert(added == 1 && jobs.Count == 1, "the same BOSS job returned on consecutive search pages must be stored once");
+        Assert(jobs[0].SourceUrls.Count == 2, "both page source links should be retained for one merged ID");
+    }
+
+    private static void TestPaginationValidation()
+    {
+        string accepted;
+        Assert(JobRules.TryValidateNextSearchPage("https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI", "https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI&page=2", out accepted), "same BOSS search URL with a page parameter should be followed");
+        Assert(accepted.Contains("page=2"), "validated page URL should be retained");
+        Assert(!JobRules.TryValidateNextSearchPage("https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI", "https://example.com/web/geek/jobs?city=101230200&query=AI&page=2", out accepted), "external pagination links must be rejected");
+        Assert(!JobRules.TryValidateNextSearchPage("https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI", "https://www.zhipin.com/job_detail/123.html", out accepted), "detail links must not be treated as list pagination");
+        Assert(!JobRules.TryValidateNextSearchPage("https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI", "https://www.zhipin.com/web/geek/jobs?city=101230200&query=Python&page=2", out accepted), "pagination must preserve the original search term");
+        Assert(!JobRules.TryValidateNextSearchPage("https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI", "file://www.zhipin.com/web/geek/jobs?city=101230200&query=AI&page=2", out accepted), "non-HTTP(S) navigation must be rejected");
     }
 
     private static void TestSameIdMerge()

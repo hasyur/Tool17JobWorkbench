@@ -16,12 +16,14 @@ namespace Tool17
 {
     public sealed partial class WorkbenchForm
     {
+        private const int PeriodicDetailCheckLimit = 5;
         private bool _browserReady;
         private string _collectorScript;
         private string _expectedNavigationUrl;
         private int _currentHttpDenialCode;
         private string _currentHttpDenialUrl;
         private CancellationTokenSource _syncCancellation;
+        private bool _paginationClickInProgress;
 
         private async Task InitializeBrowserAsync()
         {
@@ -60,7 +62,9 @@ namespace Tool17
                 SetStatus("已拦截非 BOSS 域名的页面跳转", false);
                 return;
             }
-            if (_isSyncing && _syncCancellation != null && !IsExpectedNavigation(uri.AbsoluteUri, _expectedNavigationUrl) && !IsLoginOrChallengeUrl(uri))
+            bool allowedPaginationNavigation = _paginationClickInProgress && IsBossSearchPageUrl(uri);
+            if (_isSyncing && _syncCancellation != null && !IsExpectedNavigation(uri.AbsoluteUri, _expectedNavigationUrl) &&
+                !IsLoginOrChallengeUrl(uri) && !allowedPaginationNavigation)
             {
                 _syncCancellation.Cancel();
                 SetStatus("检测到同步期间手动切换了 BOSS 页面，已停止本轮采集", false);
@@ -146,6 +150,7 @@ namespace Tool17
             int searchPages = 0;
             int listed = 0;
             int detailRead = 0;
+            int offlineCount = 0;
             bool pauseOnBrowser = false;
             try
             {
@@ -153,54 +158,100 @@ namespace Tool17
                 {
                     token.ThrowIfCancellationRequested();
                     string term = settings.SearchTerms[i];
-                    SetStatus("正在搜索 " + (i + 1) + "/" + settings.SearchTerms.Count + "：" + term, false);
-                    CollectorResult result = await NavigateAndReadUrlAsync(BuildSearchUrl(settings, term), token);
-                    if (result.State == "blocked")
+                    string pageUrl = BuildSearchUrl(settings, term);
+                    HashSet<string> visitedPageUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    HashSet<string> seenPageSignatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    int pagesForTerm = 0;
+                    CollectorResult pendingResult = null;
+                    while (true)
                     {
-                        pauseOnBrowser = true;
-                        throw new SyncPauseException(result.Message);
-                    }
-                    if (result.State == "unsupported" || result.State == "loading")
-                    {
-                        pauseOnBrowser = true;
-                        throw new SyncPauseException("搜索“" + term + "”未能确认读取成功：" + result.Message);
-                    }
-                    if (result.State == "empty")
-                    {
+                        token.ThrowIfCancellationRequested();
+                        CollectorResult result;
+                        if (pendingResult != null)
+                        {
+                            result = pendingResult;
+                            pendingResult = null;
+                            pageUrl = String.IsNullOrWhiteSpace(result.PageUrl) ? pageUrl : result.PageUrl;
+                        }
+                        else
+                        {
+                            string pageKey = PageVisitKey(pageUrl);
+                            if (!visitedPageUrls.Add(pageKey)) break;
+                            pagesForTerm++;
+                            SetStatus("正在搜索 " + (i + 1) + "/" + settings.SearchTerms.Count + "：" + term + "（第 " + pagesForTerm + " 页）", false);
+                            result = await NavigateAndReadUrlAsync(pageUrl, token);
+                        }
+                        if (result.State == "blocked")
+                        {
+                            pauseOnBrowser = true;
+                            throw new SyncPauseException(result.Message);
+                        }
+                        if (result.State == "unsupported" || result.State == "loading")
+                        {
+                            pauseOnBrowser = true;
+                            throw new SyncPauseException("搜索“" + term + "”未能确认读取成功：" + result.Message);
+                        }
+                        if (result.State == "empty")
+                        {
+                            searchPages++;
+                            break;
+                        }
+                        if (result.State != "ok" || result.PageType != "list" || result.Jobs == null || result.Jobs.Count == 0)
+                        {
+                            pauseOnBrowser = true;
+                            throw new SyncPauseException("搜索“" + term + "”没有返回可确认的职位卡片；本轮不写入结果。");
+                        }
+                        if (!String.IsNullOrWhiteSpace(result.PageUrl)) visitedPageUrls.Add(PageVisitKey(result.PageUrl));
+                        string pageSignature = PageSignature(result.Jobs, term, syncStartedUtc);
+                        if (pageSignature.Length > 0 && !seenPageSignatures.Add(pageSignature)) break;
                         searchPages++;
-                        continue;
-                    }
-                    if (result.State != "ok" || result.PageType != "list" || result.Jobs == null || result.Jobs.Count == 0)
-                    {
-                        pauseOnBrowser = true;
-                        throw new SyncPauseException("搜索“" + term + "”没有返回可确认的职位卡片；本轮不写入结果。");
-                    }
-                    searchPages++;
-                    listed += result.Jobs.Count;
-                    foreach (CapturedJob capture in result.Jobs)
-                    {
-                        JobRecord record = CreateRecord(capture, term, syncStartedUtc);
-                        if (record != null) rawBatch.Add(record);
+                        listed += result.Jobs.Count;
+                        foreach (CapturedJob capture in result.Jobs)
+                        {
+                            JobRecord record = CreateRecord(capture, term, syncStartedUtc);
+                            if (record != null) rawBatch.Add(record);
+                        }
+
+                        if (String.IsNullOrWhiteSpace(result.NextPageUrl))
+                        {
+                            if (!result.CanClickNextPage) break;
+                            pendingResult = await ClickNextPageAndReadAsync(pageSignature, result.PageUrl, term, syncStartedUtc, token);
+                            pageUrl = String.IsNullOrWhiteSpace(pendingResult.PageUrl) ? pageUrl : pendingResult.PageUrl;
+                            pagesForTerm++;
+                            continue;
+                        }
+                        string nextPageUrl;
+                        if (!JobRules.TryValidateNextSearchPage(String.IsNullOrWhiteSpace(result.PageUrl) ? pageUrl : result.PageUrl, result.NextPageUrl, out nextPageUrl))
+                        {
+                            pauseOnBrowser = true;
+                            throw new SyncPauseException("搜索“" + term + "”发现无法确认的分页地址；本轮已停止并保留旧结果。");
+                        }
+                        if (visitedPageUrls.Contains(PageVisitKey(nextPageUrl))) break;
+                        pageUrl = nextPageUrl;
                     }
                 }
 
                 token.ThrowIfCancellationRequested();
                 List<JobRecord> staged = new List<JobRecord>();
                 JobRules.MergeBatch(staged, rawBatch, syncStartedUtc, settings);
-                Dictionary<string, JobRecord> previouslyStored = new Dictionary<string, JobRecord>(StringComparer.OrdinalIgnoreCase);
-                foreach (JobRecord oldJob in _store.Data.Jobs ?? new List<JobRecord>())
-                    if (oldJob != null && !previouslyStored.ContainsKey(JobRules.GetStableKey(oldJob)))
-                        previouslyStored.Add(JobRules.GetStableKey(oldJob), oldJob);
-                List<JobRecord> detailTargets = staged.Where(x => x.Decision != "exclude")
-                    .OrderBy(x => GetDetailPriority(x, previouslyStored))
-                    .ThenBy(x => QueryOrder(x, settings))
-                    .ThenBy(x => x.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase)
-                    .Take(5).ToList();
+                List<JobRecord> detailTargets = JobRules.SelectDetailTargets(staged,
+                    _store.Data.Jobs ?? new List<JobRecord>(), syncStartedUtc, PeriodicDetailCheckLimit, settings);
+                HashSet<string> listedKeys = new HashSet<string>(staged.Select(JobRules.GetStableKey), StringComparer.OrdinalIgnoreCase);
+                List<JobRecord> historyDetailUpdates = new List<JobRecord>();
+                Dictionary<string, DateTime> historySeenTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
                 for (int i = 0; i < detailTargets.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
-                    JobRecord candidate = detailTargets[i];
+                    JobRecord selected = detailTargets[i];
+                    bool hasCurrentListing = listedKeys.Contains(JobRules.GetStableKey(selected));
+                    JobRecord candidate = hasCurrentListing ? selected : CloneRecord(selected);
+                    if (!hasCurrentListing)
+                    {
+                        string key = JobRules.GetStableKey(candidate);
+                        historySeenTimes[key] = candidate.LastSeenUtc;
+                        historyDetailUpdates.Add(candidate);
+                    }
                     if (String.IsNullOrWhiteSpace(candidate.Url) || !IsBossUrl(candidate.Url))
                     {
                         candidate.DetailStatus = "missing";
@@ -214,11 +265,20 @@ namespace Tool17
                         pauseOnBrowser = true;
                         throw new SyncPauseException(detail.Message);
                     }
+                    if (detail.State == "offline" && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl))
+                    {
+                        candidate.Availability = "offline";
+                        candidate.LastDetailCheckedUtc = DateTime.UtcNow;
+                        JobRules.Evaluate(candidate, settings);
+                        offlineCount++;
+                        continue;
+                    }
                     if (detail.State != "ok" || detail.PageType != "detail" || detail.Jobs == null || detail.Jobs.Count != 1)
                     {
                         pauseOnBrowser = true;
                         throw new SyncPauseException("职位详情页无法确认读取；本轮未保存部分结果：" + detail.Message);
                     }
+                    candidate.Availability = "active";
                     CapturedJob details = detail.Jobs[0];
                     if (!String.IsNullOrWhiteSpace(candidate.JobId) && !String.IsNullOrWhiteSpace(details.JobId) &&
                         !String.Equals(candidate.JobId, details.JobId, StringComparison.OrdinalIgnoreCase))
@@ -226,7 +286,15 @@ namespace Tool17
                         pauseOnBrowser = true;
                         throw new SyncPauseException("详情页职位 ID 与列表卡片不一致；本轮已停止并保留旧结果。");
                     }
-                    MergeDetail(candidate, details);
+                    if (!IsExpectedJobPage(candidate, detail.PageUrl))
+                    {
+                        pauseOnBrowser = true;
+                        throw new SyncPauseException("详情页地址与原职位链接不一致；本轮已停止并保留旧结果。");
+                    }
+                    MergeDetail(candidate, details, hasCurrentListing);
+                    candidate.LastDetailCheckedUtc = DateTime.UtcNow;
+                    candidate.DetailHadCurrentListing = hasCurrentListing;
+                    candidate.ListingSalaryAtDetailCheck = hasCurrentListing ? candidate.ListingSalaryText : String.Empty;
                     candidate.DetailStatus = String.IsNullOrWhiteSpace(details.Description) ? "missing" : "read";
                     JobRules.Evaluate(candidate, settings);
                     detailRead++;
@@ -238,11 +306,19 @@ namespace Tool17
                 string previousStatus = _store.Data.LastStatus;
                 DateTime? previousStatusAt = _store.Data.LastStatusAtUtc;
                 List<JobRecord> working = (previous ?? new List<JobRecord>()).Select(CloneRecord).ToList();
-                int addedCount = JobRules.MergeBatch(working, staged, DateTime.UtcNow, settings);
+                List<JobRecord> updates = staged.Concat(historyDetailUpdates).ToList();
+                int addedCount = JobRules.MergeBatch(working, updates, DateTime.UtcNow, settings);
+                foreach (JobRecord updated in historyDetailUpdates)
+                {
+                    JobRecord destination = working.FirstOrDefault(x => String.Equals(JobRules.GetStableKey(x), JobRules.GetStableKey(updated), StringComparison.OrdinalIgnoreCase));
+                    DateTime lastSeen;
+                    if (destination != null && historySeenTimes.TryGetValue(JobRules.GetStableKey(updated), out lastSeen))
+                        destination.LastSeenUtc = lastSeen;
+                }
                 _store.Data.Jobs = working;
                 _store.Data.LastSyncUtc = DateTime.UtcNow;
                 _store.Data.SyncPaused = false;
-                string done = "更新完成：搜索 " + searchPages + " 个方向，读取 " + listed + " 张职位卡，详情 " + detailRead + " 条；新增 " + addedCount + " 条。页面薪资仅代表招聘信息标注值。";
+                string done = "更新完成：搜索 " + searchPages + " 个列表页，读取 " + listed + " 张职位卡，详情 " + detailRead + " 条、确认下线 " + offlineCount + " 条；新增 " + addedCount + " 条。";
                 _store.Data.LastStatus = done;
                 _store.Data.LastStatusAtUtc = DateTime.UtcNow;
                 try { _store.Save(); }
@@ -319,6 +395,52 @@ namespace Tool17
             return result;
         }
 
+        private async Task<CollectorResult> ClickNextPageAndReadAsync(string previousSignature, string currentUrl, string term, DateTime observedUtc, CancellationToken token)
+        {
+            _paginationClickInProgress = true;
+            try
+            {
+                string clicked = await _browser.CoreWebView2.ExecuteScriptAsync("window.Tool17Collector && window.Tool17Collector.clickNextPage()");
+                if (!String.Equals((clicked ?? String.Empty).Trim().Trim('"'), "true", StringComparison.OrdinalIgnoreCase))
+                    throw new SyncPauseException("下一页按钮已变化或不可用；本轮停止并保留旧结果。");
+
+                DateTime deadline = DateTime.UtcNow.AddSeconds(20);
+                string currentKey = PageVisitKey(currentUrl);
+                while (DateTime.UtcNow < deadline)
+                {
+                    token.ThrowIfCancellationRequested();
+                    await Task.Delay(500, token);
+                    CollectorResult result;
+                    try { result = await ReadCurrentPageAsync(); }
+                    catch (OperationCanceledException) { throw; }
+                    catch { continue; }
+                    if (result.State == "blocked" || result.State == "empty") return result;
+                    bool urlChanged = !String.IsNullOrWhiteSpace(result.PageUrl) &&
+                        !String.Equals(PageVisitKey(result.PageUrl), currentKey, StringComparison.OrdinalIgnoreCase);
+                    if (urlChanged)
+                    {
+                        string validatedUrl;
+                        if (!JobRules.TryValidateNextSearchPage(currentUrl, result.PageUrl, out validatedUrl))
+                            throw new SyncPauseException("下一页按钮打开了不同的搜索地址；本轮停止并保留旧结果。");
+                        _expectedNavigationUrl = validatedUrl;
+                        return result;
+                    }
+                    if (result.State != "ok" || result.PageType != "list" || result.Jobs == null) continue;
+                    string signature = PageSignature(result.Jobs, term, observedUtc);
+                    if (!String.Equals(signature, previousSignature, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!String.IsNullOrWhiteSpace(result.PageUrl)) _expectedNavigationUrl = result.PageUrl;
+                        return result;
+                    }
+                }
+                throw new SyncPauseException("点击可见的下一页按钮后，未能确认职位列表发生变化；本轮停止并保留旧结果。");
+            }
+            finally
+            {
+                _paginationClickInProgress = false;
+            }
+        }
+
         private async Task WaitForNavigationAsync(CancellationToken token)
         {
             TaskCompletionSource<bool> completion = new TaskCompletionSource<bool>();
@@ -378,6 +500,16 @@ namespace Tool17
             if (!String.IsNullOrWhiteSpace(query)) record.SearchTerms.Add(query);
             record.Description = CleanField(capture.Description);
             record.PublishDateText = CleanField(capture.PublishDateText);
+            record.Availability = "active";
+            record.ListingObservedThisSync = true;
+            record.ListingTitleText = record.Title;
+            record.ListingCompanyText = record.Company;
+            record.ListingCityText = record.City;
+            record.ListingLocationText = record.LocationText;
+            record.ListingExperienceText = record.Experience;
+            record.ListingEducationText = record.Education;
+            record.ListingSummaryText = record.Description;
+            record.ListingPublishDateText = record.PublishDateText;
             DateTime published;
             if (TryParsePublishedDate(record.PublishDateText, out published)) record.PublishedDateUtc = published;
             record.FirstObservedUtc = observedUtc;
@@ -386,16 +518,15 @@ namespace Tool17
             return record;
         }
 
-        private void MergeDetail(JobRecord target, CapturedJob detail)
+        private void MergeDetail(JobRecord target, CapturedJob detail, bool hasCurrentListing)
         {
             if (!String.IsNullOrWhiteSpace(detail.Title)) target.Title = CleanField(detail.Title);
             if (!String.IsNullOrWhiteSpace(detail.Company)) target.Company = CleanField(detail.Company);
             string detailSalary = CleanSalary(detail.SalaryText);
-            if (!String.IsNullOrWhiteSpace(detailSalary) && !IsSalaryPlaceholder(detailSalary))
-            {
-                target.DetailSalaryText = detailSalary;
-                target.SalaryText = !String.IsNullOrWhiteSpace(target.ListingSalaryText) ? target.ListingSalaryText : detailSalary;
-            }
+            target.DetailSalaryText = IsSalaryPlaceholder(detailSalary) ? String.Empty : detailSalary;
+            if (!String.IsNullOrWhiteSpace(target.DetailSalaryText))
+                target.SalaryText = hasCurrentListing && !String.IsNullOrWhiteSpace(target.ListingSalaryText)
+                    ? target.ListingSalaryText : target.DetailSalaryText;
             if (!String.IsNullOrWhiteSpace(detail.City)) target.City = CleanField(detail.City);
             if (!String.IsNullOrWhiteSpace(detail.LocationText)) target.LocationText = CleanField(detail.LocationText);
             if (!String.IsNullOrWhiteSpace(detail.Experience)) target.Experience = CleanField(detail.Experience);
@@ -440,8 +571,59 @@ namespace Tool17
                 SalaryMinK = source.SalaryMinK,
                 SalaryMaxK = source.SalaryMaxK,
                 ListingSalaryText = source.ListingSalaryText,
-                DetailSalaryText = source.DetailSalaryText
+                DetailSalaryText = source.DetailSalaryText,
+                LastDetailCheckedUtc = source.LastDetailCheckedUtc,
+                Availability = source.Availability,
+                DetailHadCurrentListing = source.DetailHadCurrentListing,
+                ListingSalaryAtDetailCheck = source.ListingSalaryAtDetailCheck,
+                ListingTitleText = source.ListingTitleText,
+                ListingCompanyText = source.ListingCompanyText,
+                ListingCityText = source.ListingCityText,
+                ListingLocationText = source.ListingLocationText,
+                ListingExperienceText = source.ListingExperienceText,
+                ListingEducationText = source.ListingEducationText,
+                ListingSummaryText = source.ListingSummaryText,
+                ListingPublishDateText = source.ListingPublishDateText,
+                ListingObservedThisSync = false
             };
+        }
+
+        private static string PageVisitKey(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return (url ?? String.Empty).Trim();
+            return uri.Scheme.ToLowerInvariant() + "://" + uri.Host.ToLowerInvariant() + uri.AbsolutePath.ToLowerInvariant() +
+                   "?" + NormalizeQuery(uri.Query);
+        }
+
+        private string PageSignature(List<CapturedJob> captures, string term, DateTime observedUtc)
+        {
+            List<string> keys = new List<string>();
+            foreach (CapturedJob capture in captures ?? new List<CapturedJob>())
+            {
+                JobRecord record = CreateRecord(capture, term, observedUtc);
+                if (record != null) keys.Add(JobRules.GetStableKey(record));
+            }
+            return String.Join("|", keys.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray());
+        }
+
+        private static bool IsExpectedJobPage(JobRecord candidate, string pageUrl)
+        {
+            if (candidate == null || !IsBossUrl(pageUrl)) return false;
+            Uri page;
+            if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out page) ||
+                page.AbsolutePath.IndexOf("/job_detail/", StringComparison.OrdinalIgnoreCase) < 0) return false;
+            string pageId = ExtractJobId(pageUrl);
+            string expectedId = String.IsNullOrWhiteSpace(candidate.JobId) ? ExtractJobId(candidate.Url) : candidate.JobId;
+            if (!String.IsNullOrWhiteSpace(expectedId))
+                return String.Equals(expectedId, pageId, StringComparison.OrdinalIgnoreCase);
+            return IsExpectedNavigation(pageUrl, candidate.Url);
+        }
+
+        private static string ExtractJobId(string url)
+        {
+            Match match = Regex.Match(url ?? String.Empty, "/job_detail/([^/?#]+)", RegexOptions.IgnoreCase);
+            return match.Success ? Regex.Replace(match.Groups[1].Value, "\\.html$", String.Empty, RegexOptions.IgnoreCase) : String.Empty;
         }
 
         private static string BuildSearchUrl(UserSettings settings, string term)
@@ -452,7 +634,13 @@ namespace Tool17
         private static bool IsBossUrl(string url)
         {
             Uri uri;
-            return Uri.TryCreate(url, UriKind.Absolute, out uri) && IsBossHost(uri.Host);
+            return Uri.TryCreate(url, UriKind.Absolute, out uri) && IsHttpScheme(uri.Scheme) && IsBossHost(uri.Host);
+        }
+
+        private static bool IsBossSearchPageUrl(Uri uri)
+        {
+            return uri != null && IsHttpScheme(uri.Scheme) && IsBossHost(uri.Host) &&
+                   String.Equals(uri.AbsolutePath, "/web/geek/jobs", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsExpectedNavigation(string actualUrl, string expectedUrl)
@@ -493,8 +681,14 @@ namespace Tool17
         {
             if (String.IsNullOrWhiteSpace(url)) return String.Empty;
             Uri uri;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || !IsBossHost(uri.Host)) return String.Empty;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || !IsHttpScheme(uri.Scheme) || !IsBossHost(uri.Host)) return String.Empty;
             return uri.AbsoluteUri;
+        }
+
+        private static bool IsHttpScheme(string scheme)
+        {
+            return String.Equals(scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                   String.Equals(scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         }
 
         private static string CleanField(string text)
@@ -514,31 +708,6 @@ namespace Tool17
             return String.IsNullOrWhiteSpace(text) || text == "元" || text == "K" ||
                    text.IndexOf("登录查看", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    text.IndexOf("登录后查看", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static int QueryOrder(JobRecord job, UserSettings settings)
-        {
-            string query = (job.SearchTerms ?? new List<string>()).FirstOrDefault();
-            int index = settings.SearchTerms.FindIndex(x => String.Equals(x, query, StringComparison.OrdinalIgnoreCase));
-            return index < 0 ? Int32.MaxValue : index;
-        }
-
-        private static int GetDetailPriority(JobRecord candidate, Dictionary<string, JobRecord> previouslyStored)
-        {
-            JobRecord prior;
-            if (!previouslyStored.TryGetValue(JobRules.GetStableKey(candidate), out prior)) return 0;
-            bool changed = Changed(candidate.Title, prior.Title) || Changed(candidate.Company, prior.Company) ||
-                           Changed(candidate.SalaryText, prior.SalaryText) || Changed(candidate.LocationText, prior.LocationText) ||
-                           Changed(candidate.City, prior.City);
-            if (changed) return 1;
-            if (!"read".Equals(prior.DetailStatus, StringComparison.OrdinalIgnoreCase) || String.IsNullOrWhiteSpace(prior.Description)) return 2;
-            return 3;
-        }
-
-        private static bool Changed(string incoming, string previous)
-        {
-            if (String.IsNullOrWhiteSpace(incoming)) return false;
-            return !String.Equals(CleanField(incoming), CleanField(previous), StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool TryParsePublishedDate(string text, out DateTime utc)

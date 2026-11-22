@@ -36,6 +36,7 @@ namespace Tool17
                 if (store.Data.Settings == null) store.Data.Settings = UserSettings.CreateDefault();
                 if (store.Data.Jobs == null) store.Data.Jobs = new System.Collections.Generic.List<JobRecord>();
                 if (store.Data.Settings.SearchTerms == null) store.Data.Settings.SearchTerms = UserSettings.CreateDefault().SearchTerms;
+                if (store.Data.Settings.BlockedCompanies == null) store.Data.Settings.BlockedCompanies = new System.Collections.Generic.List<string>();
             }
             catch (Exception ex)
             {

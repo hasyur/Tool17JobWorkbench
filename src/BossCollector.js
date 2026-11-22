@@ -71,7 +71,7 @@
         var url = absoluteUrl(link);
         var title = firstText(card, [".job-name", ".job-title", "a[href*='/job_detail/']"]);
         var salary = firstText(card, [".job-salary", ".salary"]);
-        var company = firstText(card, [".boss-name", ".company-name"]);
+        var company = firstText(card, [".company-name", ".boss-name"]);
         var location = firstText(card, [".company-location", ".job-area", ".job-location"]);
         var cardText = clean(card);
         var infoText = firstText(card, [".job-info", ".job-card-info"]);
@@ -90,7 +90,7 @@
             city: extractCity(location), locationText: location,
             experience: readExperience(infoText) || readExperience(cardText),
             education: educationMatch ? educationMatch[0] : "",
-            url: url, description: description, publishDateText: dateText
+            url: url, description: description, publishDateText: dateText, availability: "active"
         };
     }
     function readDetail() {
@@ -109,8 +109,124 @@
             city: extractCity(locationText), locationText: locationText,
             experience: readExperience(meta),
             education: educationMatch ? educationMatch[0] : "",
-            url: window.location.href, description: description, publishDateText: dateText
+            url: window.location.href, description: description, publishDateText: dateText, availability: "active"
         };
+    }
+    function hasExplicitOfflineMessage(text) {
+        return /(?:(?:该|此|当前)?(?:职位|岗位)(?:已经|已|不再|暂不)?(?:下线|关闭|停止招聘|不再招聘|结束招聘)|招聘(?:已)?结束|该职位已失效)/.test(text || "");
+    }
+    function isInUnrelatedStatusRegion(node) {
+        var current = node ? node.parentElement : null;
+        while (current && current !== document.body) {
+            if (/sider|sidebar|recommend|related|similar|aside|job-card|job-list/i.test(String(current.className || ""))) return true;
+            current = current.parentElement;
+        }
+        return false;
+    }
+    function offlineEvidence(hasReadableDetail) {
+        var targetSelectors = [".job-banner .status", ".job-banner .job-status", ".job-primary .status", ".job-primary .job-status"];
+        for (var i = 0; i < targetSelectors.length; i++) {
+            var targetNodes = document.querySelectorAll(targetSelectors[i]);
+            for (var j = 0; j < targetNodes.length; j++) {
+                if (isInUnrelatedStatusRegion(targetNodes[j])) continue;
+                var targetStatus = clean(targetNodes[j]);
+                if (targetStatus && hasExplicitOfflineMessage(targetStatus)) return targetStatus;
+            }
+        }
+        if (hasReadableDetail) return "";
+
+        var shortPageText = clean(document.body);
+        if (!shortPageText || shortPageText.length > 600) return "";
+        var selectors = [".job-detail-status", ".job-detail-status-box", ".job-status"];
+        for (var i = 0; i < selectors.length; i++) {
+            var nodes = document.querySelectorAll(selectors[i]);
+            for (var j = 0; j < nodes.length; j++) {
+                if (isInUnrelatedStatusRegion(nodes[j])) continue;
+                var status = clean(nodes[j]);
+                if (status && hasExplicitOfflineMessage(status)) return status;
+            }
+        }
+        return "";
+    }
+    function queryValue(url, name) {
+        return url.searchParams.get(name) || "";
+    }
+    function isBossSearchPageUrl(url, current) {
+        return (url.protocol === "http:" || url.protocol === "https:") &&
+            /(^|\.)zhipin\.com$/i.test(url.hostname) &&
+            url.pathname.toLowerCase() === current.pathname.toLowerCase() &&
+            url.pathname.toLowerCase() === "/web/geek/jobs" &&
+            (!queryValue(current, "city") || queryValue(current, "city") === queryValue(url, "city")) &&
+            (!queryValue(current, "query") || queryValue(current, "query") === queryValue(url, "query"));
+    }
+    function nextPageUrl() {
+        var current;
+        try { current = new URL(window.location.href); }
+        catch (e) { return ""; }
+        if (current.pathname.toLowerCase() !== "/web/geek/jobs") return "";
+        var candidates = [];
+        var selectors = ["a[rel='next']", ".ui-page-next a", "a.ui-page-next", ".ui-pagination a.next", ".pagination a.next", "a[aria-label*='下一页']", "a[title*='下一页']", "button[aria-label*='下一页']", "button[title*='下一页']", ".ui-page-next button", "button.next-page"];
+        for (var i = 0; i < selectors.length; i++) {
+            var matches = document.querySelectorAll(selectors[i]);
+            for (var j = 0; j < matches.length; j++) candidates.push(matches[j]);
+        }
+        var anchors = document.querySelectorAll("a");
+        for (var k = 0; k < anchors.length; k++) {
+            var anchor = anchors[k];
+            var label = [clean(anchor), anchor.getAttribute("aria-label") || "", anchor.getAttribute("title") || "", anchor.getAttribute("rel") || ""]
+                .join(" ").toLowerCase();
+            if (/下一页|下页|next|»|›/.test(label)) candidates.push(anchor);
+        }
+        var seen = {};
+        for (var n = 0; n < candidates.length; n++) {
+            var node = candidates[n];
+            if (!node || !isVisible(node)) continue;
+            var className = String(node.className || "");
+            if (/disabled|disable/i.test(className) || node.getAttribute("aria-disabled") === "true" || node.getAttribute("disabled") !== null) continue;
+            var parentClass = node.parentElement ? String(node.parentElement.className || "") : "";
+            if (/disabled|disable/i.test(parentClass)) continue;
+            var href = node.getAttribute("href") || node.getAttribute("data-url") || node.getAttribute("data-href") || node.getAttribute("data-next-url");
+            if (!href || href === "#" || href.toLowerCase().indexOf("javascript:") === 0) continue;
+            var next;
+            try { next = new URL(href, current.href); }
+            catch (e) { continue; }
+            if (!isBossSearchPageUrl(next, current)) continue;
+            next.hash = "";
+            if (seen[next.href]) continue;
+            seen[next.href] = true;
+            return next.href;
+        }
+        return "";
+    }
+    function isPaginationControl(node) {
+        var current = node;
+        while (current && current !== document.body) {
+            if (/pagination|pager|page-list|ui-page/i.test(String(current.className || ""))) return true;
+            current = current.parentElement;
+        }
+        return false;
+    }
+    function findClickableNextButton() {
+        var selectors = [".ui-pagination button", ".pagination button", ".ui-page button", ".page-list button", "button.ui-page-next", "button[aria-label*='下一页']", "button[title*='下一页']"];
+        for (var i = 0; i < selectors.length; i++) {
+            var nodes = document.querySelectorAll(selectors[i]);
+            for (var j = 0; j < nodes.length; j++) {
+                var node = nodes[j];
+                if (!isPaginationControl(node) || !isVisible(node)) continue;
+                var label = [clean(node), node.getAttribute("aria-label") || "", node.getAttribute("title") || "", node.className || ""]
+                    .join(" ").toLowerCase();
+                if (!/下一页|下页|next|»|›/.test(label)) continue;
+                if (/disabled|disable/i.test(String(node.className || "")) || node.disabled === true || node.getAttribute("aria-disabled") === "true") continue;
+                return node;
+            }
+        }
+        return null;
+    }
+    function clickNextPage() {
+        var button = findClickableNextButton();
+        if (!button || typeof button.click !== "function") return false;
+        button.click();
+        return true;
     }
     function extractDescription(detail) {
         var sections = detail.querySelectorAll(".job-detail-section");
@@ -140,26 +256,33 @@
         return selected.join("\n\n");
     }
     function readPage() {
-        if (hasChallenge()) return { state: "blocked", pageType: "unknown", message: "页面要求完成安全验证；请在 BOSS 网页标签中手动处理后重新开始", jobs: [] };
-        var cards = listCards();
+        var pageUrl = window.location.href;
+        if (hasChallenge()) return { state: "blocked", pageType: "unknown", pageUrl: pageUrl, message: "页面要求完成安全验证；请在 BOSS 网页标签中手动处理后重新开始", jobs: [] };
+        if (/\/job_detail\//i.test(window.location.pathname || "")) {
+            var detail = readDetail();
+            var offlineText = offlineEvidence(!!detail);
+            if (offlineText) return { state: "offline", pageType: "detail", availability: "offline", pageUrl: pageUrl, message: "BOSS 页面明确提示该职位已下线或停止招聘", jobs: [] };
+            if (detail) return { state: "ok", pageType: "detail", availability: "active", pageUrl: pageUrl, message: "已读取职位详情页", jobs: [detail] };
+        }
+        var isSearch = (window.location.pathname || "").toLowerCase() === "/web/geek/jobs";
+        var cards = isSearch ? listCards() : [];
         if (cards.length) {
             var jobs = [];
             for (var i = 0; i < cards.length; i++) {
                 var job = readCard(cards[i]);
                 if (job.url || job.title) jobs.push(job);
             }
-            return { state: jobs.length ? "ok" : "unsupported", pageType: "list", message: jobs.length ? "读取到 " + jobs.length + " 条职位卡片" : "检测到职位列表容器，但没有可识别的职位字段", jobs: jobs };
+            return { state: jobs.length ? "ok" : "unsupported", pageType: "list", pageUrl: pageUrl, nextPageUrl: nextPageUrl(), canClickNextPage: !!findClickableNextButton(), availability: "active", message: jobs.length ? "读取到 " + jobs.length + " 条职位卡片" : "检测到职位列表容器，但没有可识别的职位字段", jobs: jobs };
         }
-        var detail = readDetail();
-        if (detail) return { state: "ok", pageType: "detail", message: "已读取职位详情页", jobs: [detail] };
         if (document.querySelector(".login-content,.login-form,.login-box") || /\/web\/user\/(?:login|register)/i.test(location.pathname)) {
-            return { state: "blocked", pageType: "unknown", message: "当前页面需要登录；请在 BOSS 网页标签中手动登录后重新开始", jobs: [] };
+            return { state: "blocked", pageType: "unknown", pageUrl: pageUrl, message: "当前页面需要登录；请在 BOSS 网页标签中手动登录后重新开始", jobs: [] };
         }
-        if (evidenceOfEmpty()) return { state: "empty", pageType: "list", message: "BOSS 页面明确显示没有符合条件的职位", jobs: [] };
-        if (document.readyState !== "complete") return { state: "loading", pageType: "unknown", message: "BOSS 页面仍在加载", jobs: [] };
-        return { state: "unsupported", pageType: "unknown", message: "页面已打开，但没有识别到职位列表或职位详情；本轮停止且保留现有结果", jobs: [] };
+        if (evidenceOfEmpty()) return { state: "empty", pageType: "list", pageUrl: pageUrl, message: "BOSS 页面明确显示没有符合条件的职位", jobs: [] };
+        if (document.readyState !== "complete") return { state: "loading", pageType: "unknown", pageUrl: pageUrl, message: "BOSS 页面仍在加载", jobs: [] };
+        return { state: "unsupported", pageType: "unknown", pageUrl: pageUrl, message: "页面已打开，但没有识别到职位列表或职位详情；本轮停止且保留现有结果", jobs: [] };
     }
     window.Tool17Collector = window.Tool17Collector || {};
     window.Tool17Collector.readPage = readPage;
+    window.Tool17Collector.clickNextPage = clickNextPage;
     return readPage();
 }());

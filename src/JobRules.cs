@@ -35,6 +35,20 @@ namespace Tool17
             if (String.IsNullOrWhiteSpace(job.Title)) job.Evidence.Add("职位标题未读取到");
             if (String.IsNullOrWhiteSpace(job.Company)) job.Evidence.Add("公司名称未读取到");
 
+            if ("offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase))
+            {
+                job.Decision = "exclude";
+                job.Evidence.Add("招聘状态：已下线（BOSS 页面明确提示职位已停止招聘）");
+                return;
+            }
+
+            if (IsCompanyBlocked(job.Company, settings == null ? null : settings.BlockedCompanies))
+            {
+                job.Decision = "exclude";
+                job.Evidence.Add("公司已在屏蔽名单：" + (job.Company ?? String.Empty));
+                return;
+            }
+
             string allText = String.Join(" ", new[] { job.Title, job.Company, job.SalaryText, job.City, job.LocationText, job.Description }.Where(x => !String.IsNullOrWhiteSpace(x)));
             string detail = job.Description ?? String.Empty;
             string title = job.Title ?? String.Empty;
@@ -109,7 +123,9 @@ namespace Tool17
 
                     double detailMinimum;
                     double detailMaximum;
-                    if (!String.IsNullOrWhiteSpace(job.ListingSalaryText) && !String.IsNullOrWhiteSpace(job.DetailSalaryText) &&
+                    if ((!job.DetailHadCurrentListing.HasValue || job.DetailHadCurrentListing.Value) &&
+                        (!job.DetailHadCurrentListing.HasValue || String.Equals(job.ListingSalaryText ?? String.Empty, job.ListingSalaryAtDetailCheck ?? String.Empty, StringComparison.OrdinalIgnoreCase)) &&
+                        !String.IsNullOrWhiteSpace(job.ListingSalaryText) && !String.IsNullOrWhiteSpace(job.DetailSalaryText) &&
                         TryParseMonthlySalaryK(job.ListingSalaryText, out min, out max) &&
                         TryParseMonthlySalaryK(job.DetailSalaryText, out detailMinimum, out detailMaximum) &&
                         (Math.Abs(min - detailMinimum) > 0.01 || Math.Abs(max - detailMaximum) > 0.01))
@@ -438,6 +454,146 @@ namespace Tool17
             return added;
         }
 
+        public static List<JobRecord> SelectDetailTargets(List<JobRecord> listedJobs, List<JobRecord> storedJobs, DateTime nowUtc, int periodicLimit, UserSettings settings)
+        {
+            List<JobRecord> listed = (listedJobs ?? new List<JobRecord>()).Where(x => x != null).ToList();
+            List<JobRecord> stored = (storedJobs ?? new List<JobRecord>()).Where(x => x != null).ToList();
+            Dictionary<string, JobRecord> storedByKey = new Dictionary<string, JobRecord>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, JobRecord> listedByKey = new Dictionary<string, JobRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (JobRecord job in stored)
+                if (!storedByKey.ContainsKey(GetStableKey(job))) storedByKey.Add(GetStableKey(job), job);
+            foreach (JobRecord job in listed)
+                if (!listedByKey.ContainsKey(GetStableKey(job))) listedByKey.Add(GetStableKey(job), job);
+
+            List<JobRecord> targets = new List<JobRecord>();
+            HashSet<string> selectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (JobRecord job in listed.OrderBy(x => x.FirstObservedUtc).ThenBy(x => x.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase))
+            {
+                if (!storedByKey.ContainsKey(GetStableKey(job)) && IsNewDetailCandidate(job, settings))
+                    AddDetailTarget(targets, selectedKeys, job);
+            }
+
+            foreach (JobRecord job in listed)
+            {
+                JobRecord previous;
+                if (!storedByKey.TryGetValue(GetStableKey(job), out previous) || !IsNewDetailCandidate(job, settings)) continue;
+                if (!IsVerifiedDetail(previous)) AddDetailTarget(targets, selectedKeys, job);
+            }
+            foreach (JobRecord job in stored)
+            {
+                JobRecord current;
+                if (listedByKey.TryGetValue(GetStableKey(job), out current) || !IsNewDetailCandidate(job, settings)) continue;
+                if (!IsVerifiedDetail(job)) AddDetailTarget(targets, selectedKeys, job);
+            }
+
+            foreach (JobRecord job in listed)
+            {
+                JobRecord previous;
+                if (!storedByKey.TryGetValue(GetStableKey(job), out previous) || !IsOldDetailCandidate(job, settings)) continue;
+                if (HasCardInfoChanged(job, previous)) AddDetailTarget(targets, selectedKeys, job);
+            }
+
+            if (periodicLimit <= 0) return targets;
+            DateTime oldestDue = nowUtc.AddDays(-7);
+            List<JobRecord> periodic = stored
+                .GroupBy(GetStableKey, StringComparer.OrdinalIgnoreCase)
+                .Select(x => x.First())
+                .Where(x => !selectedKeys.Contains(GetStableKey(x)))
+                .Where(x =>
+                {
+                    DateTime? checkedUtc = GetEffectiveDetailCheckUtc(x);
+                    return checkedUtc.HasValue ? checkedUtc.Value <= oldestDue : IsVerifiedDetail(x);
+                })
+                .Select(x => new
+                {
+                    Stored = x,
+                    Candidate = listedByKey.ContainsKey(GetStableKey(x)) ? listedByKey[GetStableKey(x)] : x
+                })
+                .Where(x => IsOldDetailCandidate(x.Candidate, settings) && !selectedKeys.Contains(GetStableKey(x.Candidate)))
+                .OrderBy(x => GetEffectiveDetailCheckUtc(x.Stored).HasValue ? GetEffectiveDetailCheckUtc(x.Stored).Value : DateTime.MinValue)
+                .ThenBy(x => x.Stored.FirstObservedUtc)
+                .ThenBy(x => x.Stored.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase)
+                .Take(periodicLimit)
+                .Select(x => x.Candidate)
+                .ToList();
+            foreach (JobRecord job in periodic) AddDetailTarget(targets, selectedKeys, job);
+            return targets;
+        }
+
+        public static DateTime? GetEffectiveDetailCheckUtc(JobRecord job)
+        {
+            if (job == null) return null;
+            return job.LastDetailCheckedUtc;
+        }
+
+        public static bool HasCardInfoChanged(JobRecord incoming, JobRecord previous)
+        {
+            if (incoming == null || previous == null) return false;
+            return ChangedCardField(incoming.ListingTitleText, previous.ListingTitleText) ||
+                   ChangedCompany(incoming.ListingCompanyText, previous.ListingCompanyText) ||
+                   ChangedSalary(incoming.ListingSalaryText, String.IsNullOrWhiteSpace(previous.ListingSalaryText) ? previous.SalaryText : previous.ListingSalaryText) ||
+                   ChangedCompany(incoming.ListingCityText, previous.ListingCityText) ||
+                   ChangedCompany(incoming.ListingLocationText, previous.ListingLocationText) ||
+                   ChangedCompany(incoming.ListingExperienceText, previous.ListingExperienceText) ||
+                   ChangedCompany(incoming.ListingEducationText, previous.ListingEducationText) ||
+                   ChangedCompany(incoming.ListingSummaryText, previous.ListingSummaryText) ||
+                   ChangedCompany(incoming.ListingPublishDateText, previous.ListingPublishDateText) ||
+                   (previous.LastDetailCheckedUtc.HasValue && previous.DetailHadCurrentListing.HasValue && !previous.DetailHadCurrentListing.Value &&
+                    !String.IsNullOrWhiteSpace(previous.DetailSalaryText) && ChangedSalary(incoming.ListingSalaryText, previous.DetailSalaryText)) ||
+                   ("offline".Equals(previous.Availability, StringComparison.OrdinalIgnoreCase) &&
+                    "active".Equals(incoming.Availability, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static bool IsCompanyBlocked(string company, IEnumerable<string> blockedCompanies)
+        {
+            string normalized = NormalizeCompanyName(company);
+            if (normalized.Length == 0) return false;
+            return (blockedCompanies ?? Enumerable.Empty<string>())
+                .Any(x => NormalizeCompanyName(x) == normalized);
+        }
+
+        public static List<string> CleanBlockedCompanies(IEnumerable<string> blockedCompanies)
+        {
+            List<string> result = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string item in blockedCompanies ?? Enumerable.Empty<string>())
+            {
+                string value = Regex.Replace((item ?? String.Empty).Trim(), "\\s+", " ");
+                string normalized = NormalizeCompanyName(value);
+                if (normalized.Length == 0 || !seen.Add(normalized)) continue;
+                result.Add(value);
+            }
+            return result;
+        }
+
+        public static string NormalizeCompanyName(string company)
+        {
+            return Regex.Replace((company ?? String.Empty).ToUpperInvariant(), "[\\p{Z}\\s]", String.Empty);
+        }
+
+        public static bool TryValidateNextSearchPage(string currentUrl, string nextUrl, out string validatedUrl)
+        {
+            validatedUrl = String.Empty;
+            Uri current;
+            Uri next;
+            if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out current) ||
+                !Uri.TryCreate(nextUrl, UriKind.Absolute, out next) ||
+                !IsHttpScheme(current.Scheme) || !IsHttpScheme(next.Scheme) ||
+                !IsBossHost(current.Host) || !IsBossHost(next.Host) ||
+                !String.Equals(current.AbsolutePath, next.AbsolutePath, StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(current.AbsolutePath, "/web/geek/jobs", StringComparison.OrdinalIgnoreCase))
+                return false;
+            foreach (string key in new[] { "city", "query" })
+            {
+                string currentValue = GetQueryValue(current.Query, key);
+                string nextValue = GetQueryValue(next.Query, key);
+                if (!String.IsNullOrEmpty(currentValue) && !String.Equals(currentValue, nextValue, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            validatedUrl = next.AbsoluteUri;
+            return true;
+        }
+
         public static bool IsChinaToday(DateTime utc, DateTime nowUtc)
         {
             TimeZoneInfo zone;
@@ -546,6 +702,77 @@ namespace Tool17
             return Regex.Replace((text ?? String.Empty).ToLowerInvariant(), "[^\\p{L}\\p{N}]", String.Empty);
         }
 
+        private static bool IsBossHost(string host)
+        {
+            return String.Equals(host, "zhipin.com", StringComparison.OrdinalIgnoreCase) ||
+                   (host ?? String.Empty).EndsWith(".zhipin.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsHttpScheme(string scheme)
+        {
+            return String.Equals(scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                   String.Equals(scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetQueryValue(string query, string key)
+        {
+            foreach (string part in (query ?? String.Empty).TrimStart('?').Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] pieces = part.Split(new[] { '=' }, 2);
+                string candidateKey = Uri.UnescapeDataString(pieces[0].Replace('+', ' '));
+                if (!String.Equals(candidateKey, key, StringComparison.OrdinalIgnoreCase)) continue;
+                return pieces.Length > 1 ? Uri.UnescapeDataString(pieces[1].Replace('+', ' ')) : String.Empty;
+            }
+            return String.Empty;
+        }
+
+        private static void AddDetailTarget(List<JobRecord> targets, HashSet<string> selectedKeys, JobRecord job)
+        {
+            string key = GetStableKey(job);
+            if (selectedKeys.Add(key)) targets.Add(job);
+        }
+
+        private static bool IsNewDetailCandidate(JobRecord job, UserSettings settings)
+        {
+            return !"exclude".Equals(job == null ? null : job.Decision, StringComparison.OrdinalIgnoreCase) && IsOldDetailCandidate(job, settings);
+        }
+
+        private static bool IsOldDetailCandidate(JobRecord job, UserSettings settings)
+        {
+            if (job == null || "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase) ||
+                IsCompanyBlocked(job.Company, settings == null ? null : settings.BlockedCompanies)) return false;
+            Uri uri;
+            return Uri.TryCreate(job.Url, UriKind.Absolute, out uri) && IsHttpScheme(uri.Scheme) && IsBossHost(uri.Host) &&
+                   uri.AbsolutePath.IndexOf("/job_detail/", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool ChangedCardField(string incoming, string previous)
+        {
+            if (String.IsNullOrWhiteSpace(incoming) || String.IsNullOrWhiteSpace(previous)) return false;
+            string left = Regex.Replace(incoming.Trim(), "\\s+", " ");
+            string right = Regex.Replace((previous ?? String.Empty).Trim(), "\\s+", " ");
+            return !String.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ChangedCompany(string incoming, string previous)
+        {
+            return !String.IsNullOrWhiteSpace(incoming) && !String.IsNullOrWhiteSpace(previous) &&
+                   !String.Equals(NormalizeCompanyName(incoming), NormalizeCompanyName(previous), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ChangedSalary(string incoming, string previous)
+        {
+            if (String.IsNullOrWhiteSpace(incoming)) return false;
+            return !String.Equals(NormalizeCardSalary(incoming), NormalizeCardSalary(previous), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeCardSalary(string salary)
+        {
+            string value = NormalizeSalaryText(salary ?? String.Empty).Trim().ToUpperInvariant();
+            value = value.Replace('–', '-').Replace('—', '-').Replace('−', '-').Replace('~', '-').Replace('～', '-').Replace('至', '-').Replace('到', '-');
+            return Regex.Replace(value, "\\s+", String.Empty);
+        }
+
         private static string ExtractJobId(string url)
         {
             if (String.IsNullOrWhiteSpace(url)) return null;
@@ -575,16 +802,41 @@ namespace Tool17
         {
             if (!String.IsNullOrWhiteSpace(source.Title)) destination.Title = source.Title;
             if (!String.IsNullOrWhiteSpace(source.Company)) destination.Company = source.Company;
-            if (!String.IsNullOrWhiteSpace(source.ListingSalaryText)) destination.ListingSalaryText = source.ListingSalaryText;
-            if (!String.IsNullOrWhiteSpace(source.DetailSalaryText)) destination.DetailSalaryText = source.DetailSalaryText;
-            if (String.IsNullOrWhiteSpace(source.ListingSalaryText) && String.IsNullOrWhiteSpace(source.DetailSalaryText) &&
-                !String.IsNullOrWhiteSpace(source.SalaryText)) destination.SalaryText = source.SalaryText;
-            if (!String.IsNullOrWhiteSpace(destination.ListingSalaryText)) destination.SalaryText = destination.ListingSalaryText;
-            else if (!String.IsNullOrWhiteSpace(destination.DetailSalaryText)) destination.SalaryText = destination.DetailSalaryText;
+            if (source.ListingObservedThisSync)
+            {
+                destination.ListingSalaryText = source.ListingSalaryText ?? String.Empty;
+                destination.ListingTitleText = source.ListingTitleText;
+                destination.ListingCompanyText = source.ListingCompanyText;
+                destination.ListingCityText = source.ListingCityText;
+                destination.ListingLocationText = source.ListingLocationText;
+                destination.ListingExperienceText = source.ListingExperienceText;
+                destination.ListingEducationText = source.ListingEducationText;
+                destination.ListingSummaryText = source.ListingSummaryText;
+                destination.ListingPublishDateText = source.ListingPublishDateText;
+            }
             if (!String.IsNullOrWhiteSpace(source.City)) destination.City = source.City;
             if (!String.IsNullOrWhiteSpace(source.LocationText)) destination.LocationText = source.LocationText;
             if (!String.IsNullOrWhiteSpace(source.Experience)) destination.Experience = source.Experience;
             if (!String.IsNullOrWhiteSpace(source.Education)) destination.Education = source.Education;
+            if (source.LastDetailCheckedUtc.HasValue)
+            {
+                destination.LastDetailCheckedUtc = source.LastDetailCheckedUtc;
+                destination.DetailStatus = source.DetailStatus;
+                destination.DetailHadCurrentListing = source.DetailHadCurrentListing;
+                destination.ListingSalaryAtDetailCheck = source.ListingSalaryAtDetailCheck;
+                destination.DetailSalaryText = source.DetailSalaryText ?? String.Empty;
+            }
+            if (source.ListingObservedThisSync)
+            {
+                if (!String.IsNullOrWhiteSpace(destination.ListingSalaryText)) destination.SalaryText = destination.ListingSalaryText;
+                else if (!String.IsNullOrWhiteSpace(destination.DetailSalaryText)) destination.SalaryText = destination.DetailSalaryText;
+                else destination.SalaryText = String.Empty;
+            }
+            if (source.LastDetailCheckedUtc.HasValue && source.DetailHadCurrentListing.HasValue && !source.DetailHadCurrentListing.Value)
+                destination.SalaryText = destination.DetailSalaryText ?? String.Empty;
+            else if (source.LastDetailCheckedUtc.HasValue && source.DetailHadCurrentListing.HasValue && source.DetailHadCurrentListing.Value)
+                destination.SalaryText = !String.IsNullOrWhiteSpace(destination.ListingSalaryText)
+                    ? destination.ListingSalaryText : destination.DetailSalaryText ?? String.Empty;
             bool sourceVerified = IsVerifiedDetail(source);
             bool destinationVerified = IsVerifiedDetail(destination);
             if (!String.IsNullOrWhiteSpace(source.Description))
@@ -602,6 +854,7 @@ namespace Tool17
             }
             if (!String.IsNullOrWhiteSpace(source.PublishDateText)) destination.PublishDateText = source.PublishDateText;
             if (source.PublishedDateUtc.HasValue) destination.PublishedDateUtc = source.PublishedDateUtc;
+            if (!String.IsNullOrWhiteSpace(source.Availability)) destination.Availability = source.Availability;
         }
 
         private static bool IsVerifiedDetail(JobRecord job)
