@@ -6,6 +6,7 @@ $temporaryExe = Join-Path $env:TEMP ('Tool17-CoreRules-' + [Guid]::NewGuid().ToS
 $sourceFiles = @(
     (Join-Path $projectRoot 'src\Models.cs'),
     (Join-Path $projectRoot 'src\JobRules.cs'),
+    (Join-Path $projectRoot 'src\WorkbenchStore.cs'),
     (Join-Path $PSScriptRoot 'CoreRulesTests.cs')
 )
 try {

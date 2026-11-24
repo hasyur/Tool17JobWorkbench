@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Tool17
@@ -49,10 +50,16 @@ namespace Tool17
                 return;
             }
 
-            string allText = String.Join(" ", new[] { job.Title, job.Company, job.SalaryText, job.City, job.LocationText, job.Description }.Where(x => !String.IsNullOrWhiteSpace(x)));
-            string detail = job.Description ?? String.Empty;
             string title = job.Title ?? String.Empty;
+            string excludedTitleTerm = FindExcludedTitleTerm(title, settings == null ? null : settings.ExcludedTitleTerms);
+            if (excludedTitleTerm != null)
+            {
+                Exclude(job, "职位标题命中排除词", "“" + excludedTitleTerm + "”");
+                return;
+            }
 
+            string allText = String.Join(" ", new[] { title, job.Company, job.SalaryText, job.City, job.LocationText, job.Description }.Where(x => !String.IsNullOrWhiteSpace(x)));
+            string detail = job.Description ?? String.Empty;
             string trainingEvidence = FindTrainingLeadEvidence(allText);
             if (trainingEvidence != null)
             {
@@ -570,6 +577,43 @@ namespace Tool17
         public static string NormalizeCompanyName(string company)
         {
             return Regex.Replace((company ?? String.Empty).ToUpperInvariant(), "[\\p{Z}\\s]", String.Empty);
+        }
+
+        public static List<string> CleanExcludedTitleTerms(IEnumerable<string> terms)
+        {
+            return (terms ?? Enumerable.Empty<string>())
+                .Where(term => !String.IsNullOrWhiteSpace(term))
+                .Select(term => term.Trim())
+                .GroupBy(NormalizeTitleForExclusion, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First())
+                .ToList();
+        }
+
+        private static string FindExcludedTitleTerm(string title, List<string> terms)
+        {
+            if (terms == null || terms.Count == 0 || String.IsNullOrWhiteSpace(title)) return null;
+            string normalizedTitle = NormalizeTitleForExclusion(title);
+            foreach (string term in terms)
+            {
+                if (String.IsNullOrWhiteSpace(term)) continue;
+                string normalizedTerm = NormalizeTitleForExclusion(term);
+                if (Regex.IsMatch(normalizedTerm, @"^[A-Za-z0-9]+$"))
+                {
+                    string pattern = @"(?<![A-Za-z0-9])" + normalizedTerm + @"(?![A-Za-z0-9])";
+                    if (Regex.IsMatch(normalizedTitle, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return term;
+                }
+                else if (normalizedTitle.IndexOf(normalizedTerm, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return term;
+                }
+            }
+            return null;
+        }
+
+        private static string NormalizeTitleForExclusion(string value)
+        {
+            string normalized = Regex.Replace(value.Normalize(NormalizationForm.FormKC).Trim(), @"\s+", " ");
+            return Regex.Replace(normalized, @"(?<=[\u4e00-\u9fff]) | (?=[\u4e00-\u9fff])", String.Empty);
         }
 
         public static bool TryValidateNextSearchPage(string currentUrl, string nextUrl, out string validatedUrl)

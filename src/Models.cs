@@ -41,6 +41,7 @@ namespace Tool17
         [DataMember(Order = 7)] public int SyncIntervalHours { get; set; }
         [DataMember(Order = 8)] public List<string> ExperienceFilters { get; set; }
         [DataMember(Order = 9)] public List<string> BlockedCompanies { get; set; }
+        [DataMember(Order = 10)] public List<string> ExcludedTitleTerms { get; set; }
 
         public static UserSettings CreateDefault()
         {
@@ -54,7 +55,8 @@ namespace Tool17
                 AutoSync = true,
                 SyncIntervalHours = 12,
                 ExperienceFilters = new List<string>(),
-                BlockedCompanies = new List<string>()
+                BlockedCompanies = new List<string>(),
+                ExcludedTitleTerms = new List<string> { "FDE", "AI训练" }
             };
         }
     }

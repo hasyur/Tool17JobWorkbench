@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Tool17;
 
@@ -41,6 +42,8 @@ internal static class CoreRulesTests
         Run("new verified shorter JD replaces older longer JD", TestVerifiedJdPrecedence);
         Run("verified JD survives newer list preview", TestVerifiedJdSurvivesPreview);
         Run("company blocklist matches full names and can be removed without losing disposition", TestCompanyBlocklist);
+        Run("editable exclusions match job titles and preserve disposition", TestTitleExclusions);
+        Run("older workbenches apply title exclusions and keep a deliberately empty list on reopen", TestTitleExclusionPersistence);
         Run("historic detail salary supersedes stale listing salary", TestHistoricDetailSalary);
         Run("listing/detail salary conflict is kept when both were read together", TestCurrentListingDetailSalaryConflict);
         Run("reappearing card that conflicts with a prior history detail is rechecked", TestReappearingCardAfterHistoricSalaryChange);
@@ -686,6 +689,66 @@ internal static class CoreRulesTests
         DateTime first = new DateTime(2026, 11, 12, 16, 30, 0, DateTimeKind.Utc);
         DateTime now = new DateTime(2026, 11, 12, 17, 0, 0, DateTimeKind.Utc);
         Assert(JobRules.IsChinaToday(first, now), "timestamps on the same China calendar date should match");
+    }
+
+    private static void TestTitleExclusions()
+    {
+        UserSettings settings = UserSettings.CreateDefault();
+        const string duties = "负责开发 Agent 应用并实现 RAG 知识库问答";
+        JobRecord fde = GoodJob("fde前沿部署工程师AI", duties, "8-12K");
+        fde.Disposition = "reviewed";
+        JobRules.Evaluate(fde, settings);
+        Assert(fde.Decision == "exclude" && ContainsEvidence(fde, "FDE"), "lowercase FDE in a title should be excluded with evidence");
+
+        JobRecord training = GoodJob("ＡＩ 训练师", duties, "8-12K");
+        JobRules.Evaluate(training, settings);
+        Assert(training.Decision == "exclude" && ContainsEvidence(training, "AI训练"), "AI training title should match across spacing and width");
+
+        JobRecord other = GoodJob("Agent应用开发工程师（AFDE）", duties + "，与 FDE 和 AI 训练团队协作", "8-12K");
+        JobRules.Evaluate(other, settings);
+        Assert(other.Decision == "recommend", "matches inside other ASCII words or in the description should not be excluded");
+
+        settings.ExcludedTitleTerms = JobRules.CleanExcludedTitleTerms(new[] { " ", " RAG开发 ", "ＲＡＧ 开发" });
+        Assert(settings.ExcludedTitleTerms.SequenceEqual(new[] { "RAG开发" }), "equivalent terms should be deduplicated");
+        JobRules.Evaluate(fde, settings);
+        Assert(fde.Decision == "recommend" && fde.Disposition == "reviewed", "removing a term should restore ordinary screening and preserve disposition");
+        JobRecord rag = GoodJob("RAG 开发工程师", duties, "8-12K");
+        JobRules.Evaluate(rag, settings);
+        Assert(rag.Decision == "exclude" && ContainsEvidence(rag, "RAG开发"), "an added term should apply on reevaluation");
+    }
+
+    private static void TestTitleExclusionPersistence()
+    {
+        string file = Path.Combine(Path.GetTempPath(), "Tool17-TitleExclusions-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            WorkbenchStore legacy = new WorkbenchStore(file);
+            legacy.Data.Settings.ExcludedTitleTerms = null;
+            JobRecord oldJob = GoodJob("AI训练师", "开发 Agent 应用和 RAG 知识库", "8-12K");
+            oldJob.LastSeenUtc = oldJob.FirstObservedUtc;
+            JobRules.Evaluate(oldJob, legacy.Data.Settings);
+            Assert(oldJob.Decision == "recommend", "legacy fixture should start as recommended");
+            legacy.Data.Jobs.Add(oldJob);
+            legacy.Save();
+
+            WorkbenchStore migrated = WorkbenchStore.Open(file);
+            Assert(migrated.Data.Settings.ExcludedTitleTerms.SequenceEqual(new[] { "FDE", "AI训练" }), "old settings should receive the two defaults");
+            Assert(migrated.Data.Jobs.Single().Decision == "exclude", "existing job should be reevaluated on migration");
+            Assert(WorkbenchStore.Open(file).Data.Jobs.Single().Decision == "exclude", "migrated decision should be saved");
+
+            migrated.Data.Settings.ExcludedTitleTerms.Clear();
+            JobRules.Evaluate(migrated.Data.Jobs.Single(), migrated.Data.Settings);
+            migrated.Save();
+
+            WorkbenchStore reopened = WorkbenchStore.Open(file);
+            Assert(reopened.Data.Settings.ExcludedTitleTerms.Count == 0, "an explicitly cleared list should stay empty");
+            Assert(reopened.Data.Jobs.Single().Decision == "recommend", "clearing exclusions should restore ordinary screening across restarts");
+        }
+        finally
+        {
+            File.Delete(file);
+            File.Delete(file + ".tmp");
+        }
     }
 
     private static JobRecord GoodJob(string title, string description, string salary)

@@ -27,16 +27,19 @@ namespace Tool17
         {
             WorkbenchStore store = new WorkbenchStore(filePath);
             if (!File.Exists(filePath)) return store;
+            bool addTitleExclusionDefaults;
             try
             {
                 DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(WorkbenchData));
                 using (FileStream stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
                     store.Data = serializer.ReadObject(stream) as WorkbenchData;
                 if (store.Data == null) throw new InvalidDataException("本地数据文件内容为空");
+                addTitleExclusionDefaults = store.Data.Settings == null || store.Data.Settings.ExcludedTitleTerms == null;
                 if (store.Data.Settings == null) store.Data.Settings = UserSettings.CreateDefault();
                 if (store.Data.Jobs == null) store.Data.Jobs = new System.Collections.Generic.List<JobRecord>();
                 if (store.Data.Settings.SearchTerms == null) store.Data.Settings.SearchTerms = UserSettings.CreateDefault().SearchTerms;
                 if (store.Data.Settings.BlockedCompanies == null) store.Data.Settings.BlockedCompanies = new System.Collections.Generic.List<string>();
+                if (store.Data.Settings.ExcludedTitleTerms == null) store.Data.Settings.ExcludedTitleTerms = UserSettings.CreateDefault().ExcludedTitleTerms;
             }
             catch (Exception ex)
             {
@@ -56,10 +59,11 @@ namespace Tool17
             }
 
             bool updateSalaryRules = store.Data.Version < WorkbenchData.CurrentVersion;
-            bool reparsed = updateSalaryRules;
+            bool recheckAllJobs = updateSalaryRules || addTitleExclusionDefaults;
+            bool reparsed = recheckAllJobs;
             foreach (JobRecord job in store.Data.Jobs)
             {
-                if (job == null || (!updateSalaryRules && !JobRules.NormalizeStoredSalary(job))) continue;
+                if (job == null || (!recheckAllJobs && !JobRules.NormalizeStoredSalary(job))) continue;
                 JobRules.Evaluate(job, store.Data.Settings);
                 reparsed = true;
             }
@@ -67,7 +71,7 @@ namespace Tool17
             {
                 if (updateSalaryRules) store.Data.Version = WorkbenchData.CurrentVersion;
                 try { store.Save(); }
-                catch (Exception ex) { store.LoadError = "已重新筛选本地薪资，保存失败：" + ex.Message; }
+                catch (Exception ex) { store.LoadError = "已重新筛选本地职位，保存失败：" + ex.Message; }
             }
             return store;
         }

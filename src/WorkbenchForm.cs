@@ -32,6 +32,7 @@ namespace Tool17
         private Button _openJobButton;
         private Button _blockCompanyButton;
         private TextBox _termsBox;
+        private TextBox _excludedTitleTermsBox;
         private TextBox _blockedCompaniesBox;
         private TextBox _cityBox;
         private TextBox _cityCodeBox;
@@ -314,6 +315,19 @@ namespace Tool17
                 AutoSize = true
             });
 
+            AddSettingHeader(grid, "职位排除");
+            AddSettingRow(grid, "标题排除词（每行一个）", out _excludedTitleTermsBox);
+            _excludedTitleTermsBox.Multiline = true;
+            _excludedTitleTermsBox.Height = 66;
+            _excludedTitleTermsBox.ScrollBars = ScrollBars.Vertical;
+            _excludedTitleTermsBox.AcceptsReturn = true;
+            AddControlRow(grid, new Label
+            {
+                Text = "只匹配职位标题，命中任一词就排除。可增删或留空，保存后立即重筛现有职位。",
+                ForeColor = Color.FromArgb(95, 107, 125),
+                AutoSize = true
+            });
+
             AddSettingHeader(grid, "公司屏蔽");
             AddSettingRow(grid, "屏蔽公司全名（每行一个）", out _blockedCompaniesBox);
             _blockedCompaniesBox.Multiline = true;
@@ -494,6 +508,7 @@ namespace Tool17
             _salaryMaxBox.Value = Math.Min(_salaryMaxBox.Maximum, Math.Max(_salaryMaxBox.Minimum, settings.SalaryMaxK));
             foreach (CheckBox box in _experienceBoxes)
                 box.Checked = settings.ExperienceFilters != null && settings.ExperienceFilters.Contains(box.Text);
+            _excludedTitleTermsBox.Text = String.Join(Environment.NewLine, JobRules.CleanExcludedTitleTerms(settings.ExcludedTitleTerms));
             if (_blockedCompaniesBox != null)
                 _blockedCompaniesBox.Text = String.Join(Environment.NewLine, JobRules.CleanBlockedCompanies(settings.BlockedCompanies));
             _autoSyncBox.Checked = settings.AutoSync;
@@ -792,32 +807,42 @@ namespace Tool17
                 MessageBox.Show(this, "目标薪资下限不能高于上限。", "搜索设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return false;
             }
-            UserSettings settings = _store.Data.Settings ?? UserSettings.CreateDefault();
-            settings.SearchTerms = terms;
-            settings.BlockedCompanies = JobRules.CleanBlockedCompanies((_blockedCompaniesBox.Text ?? String.Empty)
-                .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries));
-            settings.City = _cityBox.Text.Trim();
-            settings.CityCode = _cityCodeBox.Text.Trim();
-            settings.SalaryMinK = (int)_salaryMinBox.Value;
-            settings.SalaryMaxK = (int)_salaryMaxBox.Value;
-            settings.ExperienceFilters = _experienceBoxes.Where(box => box.Checked).Select(box => box.Text).ToList();
-            settings.AutoSync = _autoSyncBox.Checked;
-            settings.SyncIntervalHours = (int)_intervalBox.Value;
+            UserSettings previousSettings = _store.Data.Settings;
+            List<JobRecord> previousJobs = _store.Data.Jobs;
+            UserSettings settings = new UserSettings
+            {
+                SearchTerms = terms,
+                ExcludedTitleTerms = JobRules.CleanExcludedTitleTerms(_excludedTitleTermsBox.Lines),
+                BlockedCompanies = JobRules.CleanBlockedCompanies((_blockedCompaniesBox.Text ?? String.Empty)
+                    .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries)),
+                City = _cityBox.Text.Trim(),
+                CityCode = _cityCodeBox.Text.Trim(),
+                SalaryMinK = (int)_salaryMinBox.Value,
+                SalaryMaxK = (int)_salaryMaxBox.Value,
+                ExperienceFilters = _experienceBoxes.Where(box => box.Checked).Select(box => box.Text).ToList(),
+                AutoSync = _autoSyncBox.Checked,
+                SyncIntervalHours = (int)_intervalBox.Value
+            };
+            List<JobRecord> jobs = (previousJobs ?? new List<JobRecord>()).Where(job => job != null).Select(CloneRecord).ToList();
+            foreach (JobRecord job in jobs) JobRules.Evaluate(job, settings);
             _store.Data.Settings = settings;
-            foreach (JobRecord job in _store.Data.Jobs ?? new List<JobRecord>()) JobRules.Evaluate(job, settings);
+            _store.Data.Jobs = jobs;
             try
             {
                 _store.Save();
-                RefreshAllViews();
-                UpdateNextUpdateLabel();
-                if (showToast) SetStatus("搜索设置已保存，现有结果已按新条件重新筛选", false);
-                return true;
             }
             catch (Exception ex)
             {
+                _store.Data.Settings = previousSettings;
+                _store.Data.Jobs = previousJobs;
                 SetStatus("保存搜索设置失败：" + ex.Message, false);
                 return false;
             }
+            _excludedTitleTermsBox.Text = String.Join(Environment.NewLine, settings.ExcludedTitleTerms);
+            RefreshAllViews();
+            UpdateNextUpdateLabel();
+            if (showToast) SetStatus("搜索设置已保存，现有结果已按新条件重新筛选", false);
+            return true;
         }
 
         private void UpdateButtonState(bool syncing)
