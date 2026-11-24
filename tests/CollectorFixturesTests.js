@@ -52,6 +52,7 @@ function makeContext(state) {
     const body = node(state.bodyText || "", { queries: state.bodyQueries || {} });
     const document = {
         body,
+        title: state.title || "",
         readyState: "complete",
         querySelectorAll(selector) {
             if (selector === ".job-card-box") return state.cards || [];
@@ -186,6 +187,20 @@ run("unrelated sidebar offline text does not hide the target job detail", functi
     assert(result.state === "ok" && result.availability === "active", "a sidebar status must not mark the target detail offline");
     assert(result.jobs.length === 1 && result.jobs[0].description.indexOf("负责开发 RAG 知识库应用") >= 0,
         "the valid target job description must be collected despite unrelated sidebar text");
+});
+
+run("BOSS not-found page is only skippable for a job detail", function () {
+    const title = "您访问的页面不存在-BOSS直聘";
+    const detailUrl = "https://www.zhipin.com/job_detail/missing-1.html";
+    const missing = makeContext({ href: detailUrl, title });
+    const detailResult = missing.window.Tool17Collector.readPage();
+    assert(detailResult.state === "not_found" && !detailResult.availability, "missing page does not establish recruitment status");
+
+    const search = makeContext({ href: "https://www.zhipin.com/web/geek/jobs?query=AI", title });
+    assert(search.window.Tool17Collector.readPage().state === "unsupported", "a missing search page must still stop the sync");
+
+    const challenge = makeContext({ href: detailUrl, title, bodyText: "请完成安全验证" });
+    assert(challenge.window.Tool17Collector.readPage().state === "blocked", "a visible challenge must take precedence");
 });
 
 process.stdout.write("PASS " + passed + " collector fixture cases\n");

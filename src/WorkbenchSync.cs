@@ -151,6 +151,7 @@ namespace Tool17
             int listed = 0;
             int detailRead = 0;
             int offlineCount = 0;
+            int missingDetailCount = 0;
             bool pauseOnBrowser = false;
             try
             {
@@ -246,12 +247,6 @@ namespace Tool17
                     JobRecord selected = detailTargets[i];
                     bool hasCurrentListing = listedKeys.Contains(JobRules.GetStableKey(selected));
                     JobRecord candidate = hasCurrentListing ? selected : CloneRecord(selected);
-                    if (!hasCurrentListing)
-                    {
-                        string key = JobRules.GetStableKey(candidate);
-                        historySeenTimes[key] = candidate.LastSeenUtc;
-                        historyDetailUpdates.Add(candidate);
-                    }
                     if (String.IsNullOrWhiteSpace(candidate.Url) || !IsBossUrl(candidate.Url))
                     {
                         candidate.DetailStatus = "missing";
@@ -259,11 +254,21 @@ namespace Tool17
                         continue;
                     }
                     SetStatus("正在读取详情 " + (i + 1) + "/" + detailTargets.Count + "：" + candidate.Title, false);
-                    CollectorResult detail = await NavigateAndReadUrlAsync(candidate.Url, token);
+                    CollectorResult detail = await NavigateAndReadUrlAsync(candidate.Url, token, candidate);
                     if (detail.State == "blocked")
                     {
                         pauseOnBrowser = true;
                         throw new SyncPauseException(detail.Message);
+                    }
+                    if (detail.State == "not_found" && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl))
+                    {
+                        missingDetailCount++;
+                        continue;
+                    }
+                    if (!hasCurrentListing)
+                    {
+                        historySeenTimes[JobRules.GetStableKey(candidate)] = candidate.LastSeenUtc;
+                        historyDetailUpdates.Add(candidate);
                     }
                     if (detail.State == "offline" && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl))
                     {
@@ -319,6 +324,7 @@ namespace Tool17
                 _store.Data.LastSyncUtc = DateTime.UtcNow;
                 _store.Data.SyncPaused = false;
                 string done = "更新完成：搜索 " + searchPages + " 个列表页，读取 " + listed + " 张职位卡，详情 " + detailRead + " 条、确认下线 " + offlineCount + " 条；新增 " + addedCount + " 条。";
+                if (missingDetailCount > 0) done += "已跳过 " + missingDetailCount + " 条详情页不存在的职位。";
                 _store.Data.LastStatus = done;
                 _store.Data.LastStatusAtUtc = DateTime.UtcNow;
                 try { _store.Save(); }
@@ -375,15 +381,25 @@ namespace Tool17
             }
         }
 
-        private async Task<CollectorResult> NavigateAndReadUrlAsync(string url, CancellationToken token)
+        private async Task<CollectorResult> NavigateAndReadUrlAsync(string url, CancellationToken token, JobRecord job = null)
         {
             _expectedNavigationUrl = url;
             _currentHttpDenialCode = 0;
             _currentHttpDenialUrl = String.Empty;
-            Task navigation = WaitForNavigationAsync(token);
-            _browser.CoreWebView2.Navigate(url);
-            await navigation;
+            CoreWebView2NavigationCompletedEventArgs navigation = await NavigateForSyncAsync(url, token);
             ThrowIfExplicitHttpDenial();
+            int statusCode = navigation.HttpStatusCode;
+            string pageUrl = _browser.CoreWebView2.Source;
+            if (statusCode == 403 || statusCode == 429)
+                throw CreateHttpDenialException(statusCode, pageUrl);
+            if ((statusCode == 404 || statusCode == 410) && IsExpectedJobPage(job, pageUrl))
+                return new CollectorResult { State = "not_found", PageType = "detail", PageUrl = pageUrl };
+            if (!navigation.IsSuccess || statusCode >= 400)
+            {
+                string pageName = job == null ? "搜索页" : "职位详情页";
+                string error = statusCode >= 400 ? "HTTP " + statusCode : navigation.WebErrorStatus.ToString();
+                throw new IOException("BOSS " + pageName + "打开失败（" + error + "）");
+            }
             await Task.Delay(1800, token);
             ThrowIfExplicitHttpDenial();
             CollectorResult result = await ReadCurrentPageAsync();
@@ -441,30 +457,37 @@ namespace Tool17
             }
         }
 
-        private async Task WaitForNavigationAsync(CancellationToken token)
+        private async Task<CoreWebView2NavigationCompletedEventArgs> NavigateForSyncAsync(string url, CancellationToken token)
         {
-            TaskCompletionSource<bool> completion = new TaskCompletionSource<bool>();
-            EventHandler<CoreWebView2NavigationCompletedEventArgs> handler = delegate(object sender, CoreWebView2NavigationCompletedEventArgs args)
+            CoreWebView2 core = _browser.CoreWebView2;
+            ulong? navigationId = null;
+            TaskCompletionSource<CoreWebView2NavigationCompletedEventArgs> completion = new TaskCompletionSource<CoreWebView2NavigationCompletedEventArgs>();
+            EventHandler<CoreWebView2NavigationStartingEventArgs> starting = delegate(object sender, CoreWebView2NavigationStartingEventArgs args)
             {
-                completion.TrySetResult(args.IsSuccess);
+                if (!navigationId.HasValue && !args.IsRedirected && IsExpectedNavigation(args.Uri, url))
+                    navigationId = args.NavigationId;
             };
-            _browser.CoreWebView2.NavigationCompleted += handler;
+            EventHandler<CoreWebView2NavigationCompletedEventArgs> completed = delegate(object sender, CoreWebView2NavigationCompletedEventArgs args)
+            {
+                if (navigationId == args.NavigationId)
+                    completion.TrySetResult(args);
+            };
+            core.NavigationStarting += starting;
+            core.NavigationCompleted += completed;
             try
             {
+                token.ThrowIfCancellationRequested();
+                core.Navigate(url);
                 Task timeout = Task.Delay(TimeSpan.FromSeconds(45), token);
                 Task finished = await Task.WhenAny(completion.Task, timeout);
                 token.ThrowIfCancellationRequested();
                 if (finished != completion.Task) throw new TimeoutException("等待 BOSS 网页加载超过 45 秒");
-                bool success = await completion.Task;
-                if (!success)
-                {
-                    ThrowIfExplicitHttpDenial();
-                    throw new IOException("BOSS 网页导航失败；请检查网络后重试");
-                }
+                return await completion.Task;
             }
             finally
             {
-                _browser.CoreWebView2.NavigationCompleted -= handler;
+                core.NavigationStarting -= starting;
+                core.NavigationCompleted -= completed;
             }
         }
 
@@ -662,7 +685,12 @@ namespace Tool17
         private void ThrowIfExplicitHttpDenial()
         {
             if (_currentHttpDenialCode == 403 || _currentHttpDenialCode == 429)
-                throw new SyncPauseException("BOSS 页面返回 HTTP " + _currentHttpDenialCode + "（" + _currentHttpDenialUrl + "）；已暂停自动更新，请在网页中确认账号/访问状态后手动重试。");
+                throw CreateHttpDenialException(_currentHttpDenialCode, _currentHttpDenialUrl);
+        }
+
+        private static SyncPauseException CreateHttpDenialException(int statusCode, string url)
+        {
+            return new SyncPauseException("BOSS 页面返回 HTTP " + statusCode + "（" + url + "）；已暂停自动更新，请在网页中确认账号/访问状态后手动重试。");
         }
 
         private static string NormalizeQuery(string query)

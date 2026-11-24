@@ -263,6 +263,8 @@
             var offlineText = offlineEvidence(!!detail);
             if (offlineText) return { state: "offline", pageType: "detail", availability: "offline", pageUrl: pageUrl, message: "BOSS 页面明确提示该职位已下线或停止招聘", jobs: [] };
             if (detail) return { state: "ok", pageType: "detail", availability: "active", pageUrl: pageUrl, message: "已读取职位详情页", jobs: [detail] };
+            if (/^\s*您访问的页面不存在\s*[-－–—]\s*BOSS直聘\s*$/i.test(document.title || ""))
+                return { state: "not_found", pageType: "detail", pageUrl: pageUrl, message: "BOSS 职位详情页不存在", jobs: [] };
         }
         var isSearch = (window.location.pathname || "").toLowerCase() === "/web/geek/jobs";
         var cards = isSearch ? listCards() : [];
