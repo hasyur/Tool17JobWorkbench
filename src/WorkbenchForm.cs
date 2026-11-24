@@ -355,7 +355,7 @@ namespace Tool17
             Label explanation = new Label();
             explanation.AutoSize = true;
             explanation.MaximumSize = new Size(950, 0);
-            explanation.Text = "工作台通过内置 BOSS 网页读取已显示的招聘卡片，并跟随页面可识别的分页。新岗位和未读详情会优先核验；变化旧岗当轮复查，其余满 7 天的旧岗每轮最多复查 5 个。不会自动投递、发起沟通或绕过登录/验证；遇到验证会停止并保留上次结果。数据保存在本机用户目录。";
+            explanation.Text = "工作台通过内置 BOSS 网页读取已显示的招聘卡片，并跟随页面可识别的分页。推荐页中超过 3 天未核验或没有核验时间的职位优先复查，其后核验新职位、未读详情和卡片有变化的职位。不会自动投递、发起沟通或绕过登录/验证；遇到验证会停止并保留上次结果。数据保存在本机用户目录。";
             explanation.ForeColor = Color.FromArgb(69, 84, 105);
             AddControlRow(grid, explanation);
             Button save = new Button { Text = "保存搜索设置", Width = 148, Height = 40, BackColor = Color.FromArgb(36, 137, 95), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
@@ -435,8 +435,7 @@ namespace Tool17
             AddColumn(grid, "SalaryDisplay", "页面薪资", 110, 12);
             AddColumn(grid, "ExperienceDisplay", "工作经验", 90, 10);
             AddColumn(grid, "LocationDisplay", "地点", 140, 16);
-            AddColumn(grid, "AvailabilityDisplay", "招聘状态", 94, 10);
-            AddColumn(grid, "LastCheckDisplay", "最近详情核验", 126, 14);
+            AddColumn(grid, "HiringCheckDisplay", "招聘核验", 180, 22);
             AddColumn(grid, "DecisionDisplay", "筛选结果", 110, 12);
             AddColumn(grid, "DuplicateText", "同岗", 84, 8);
             grid.SelectionChanged += delegate { if (_jobTabs.SelectedTab == page) ShowSelectedEntry(); };
@@ -565,8 +564,8 @@ namespace Tool17
             string decision = job.Decision ?? "review";
             string disposition = job.Disposition ?? "none";
             if (filter == "offline") return "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
-            if (filter == "today") return decision == "recommend" && disposition == "none" && JobRules.IsChinaToday(GetCanonicalFirstSeen(job), DateTime.UtcNow);
-            if (filter == "recommend") return decision == "recommend" && disposition == "none";
+            if (filter == "today") return JobRules.IsUnprocessedRecommendation(job) && JobRules.IsChinaToday(GetCanonicalFirstSeen(job), DateTime.UtcNow);
+            if (filter == "recommend") return JobRules.IsUnprocessedRecommendation(job);
             if (filter == "review") return decision == "review" && disposition == "none";
             if (filter == "exclude") return decision == "exclude" && disposition == "none" && !"offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
             if (filter == "reviewed") return disposition == "reviewed";
@@ -638,9 +637,7 @@ namespace Tool17
                 lines.Add("地点：" + (String.IsNullOrWhiteSpace(job.LocationText) ? job.City ?? "未读取" : job.LocationText));
                 lines.Add("结论：" + DecisionLabel(job) + "　处理状态：" + DispositionLabel(job.Disposition));
                 lines.Add("首次观察：" + FormatChinaTime(job.FirstObservedUtc) + "　最近观察：" + FormatChinaTime(job.LastSeenUtc));
-                DateTime? lastDetailCheck = JobRules.GetEffectiveDetailCheckUtc(job);
-                lines.Add("招聘状态：" + AvailabilityLabel(job.Availability));
-                lines.Add("最近详情核验：" + (lastDetailCheck.HasValue ? FormatChinaTime(lastDetailCheck.Value) : "未记录；旧数据待首次复查"));
+                lines.Add("招聘核验：" + FormatHiringCheck(job));
                 lines.Add("发布日期：" + (job.PublishedDateUtc.HasValue ? FormatChinaDate(job.PublishedDateUtc.Value) : "未读取到可核实的具体日期") +
                     (String.IsNullOrWhiteSpace(job.PublishDateText) ? String.Empty : "（页面文字：" + job.PublishDateText + "）"));
                 lines.Add("详情状态：" + (job.DetailStatus == "read" ? "已读取" : job.DetailStatus == "inline" ? "列表含职责摘要" : "未读取/不完整"));
@@ -880,11 +877,17 @@ namespace Tool17
             return "待核实";
         }
 
-        private string AvailabilityLabel(string availability)
+        private static string FormatHiringCheck(JobRecord job)
         {
-            if ("offline".Equals(availability, StringComparison.OrdinalIgnoreCase)) return "已下线（页面明确提示）";
-            if ("active".Equals(availability, StringComparison.OrdinalIgnoreCase)) return "招聘中（列表/详情可见）";
-            return "尚未核验";
+            DateTime? checkedUtc = JobRules.GetEffectiveDetailCheckUtc(job);
+            string time = checkedUtc.HasValue ? FormatChinaTime(checkedUtc.Value) : "时间未记录";
+            if ("offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase)) return "已下线 · " + time;
+            if (!checkedUtc.HasValue)
+                return "active".Equals(job.Availability, StringComparison.OrdinalIgnoreCase) ? "列表可见 · 待核验" : "待核验";
+            string checkedAvailability = job.LastDetailAvailability ?? job.Availability;
+            if ("active".Equals(checkedAvailability, StringComparison.OrdinalIgnoreCase)) return "在招 · " + time;
+            if ("offline".Equals(checkedAvailability, StringComparison.OrdinalIgnoreCase)) return "待复查 · " + time;
+            return "已核验 · " + time;
         }
 
         private string DispositionLabel(string disposition)
@@ -948,8 +951,7 @@ namespace Tool17
             public string SalaryDisplay { get; private set; }
             public string ExperienceDisplay { get; private set; }
             public string LocationDisplay { get; private set; }
-            public string AvailabilityDisplay { get; private set; }
-            public string LastCheckDisplay { get; private set; }
+            public string HiringCheckDisplay { get; private set; }
             public string DecisionDisplay { get; private set; }
             public string DuplicateText { get; private set; }
             public bool IsRecommended { get; private set; }
@@ -970,10 +972,7 @@ namespace Tool17
                 SalaryDisplay = FormatSalary(Primary.SalaryText);
                 ExperienceDisplay = FormatExperience(Primary.Experience);
                 LocationDisplay = String.IsNullOrWhiteSpace(Primary.LocationText) ? Primary.City ?? "地点未读取" : Primary.LocationText;
-                AvailabilityDisplay = "offline".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "已下线" :
-                    "active".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "在招可见" : "未核验";
-                DateTime? detailChecked = JobRules.GetEffectiveDetailCheckUtc(Primary);
-                LastCheckDisplay = detailChecked.HasValue ? WorkbenchForm.FormatChinaTime(detailChecked.Value) : "未核验";
+                HiringCheckDisplay = FormatHiringCheck(Primary);
                 DecisionDisplay = "offline".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "已下线" :
                     Primary.Decision == "recommend" ? "符合条件" : Primary.Decision == "exclude" ? "已排除" : "待核实";
                 DuplicateText = members.Count > 1 ? "疑似重复 ×" + members.Count : String.Empty;

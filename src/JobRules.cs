@@ -461,7 +461,7 @@ namespace Tool17
             return added;
         }
 
-        public static List<JobRecord> SelectDetailTargets(List<JobRecord> listedJobs, List<JobRecord> storedJobs, DateTime nowUtc, int periodicLimit, UserSettings settings)
+        public static List<JobRecord> SelectDetailTargets(List<JobRecord> listedJobs, List<JobRecord> storedJobs, DateTime nowUtc, UserSettings settings)
         {
             List<JobRecord> listed = (listedJobs ?? new List<JobRecord>()).Where(x => x != null).ToList();
             List<JobRecord> stored = (storedJobs ?? new List<JobRecord>()).Where(x => x != null).ToList();
@@ -474,6 +474,19 @@ namespace Tool17
 
             List<JobRecord> targets = new List<JobRecord>();
             HashSet<string> selectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            DateTime recommendationDue = nowUtc.AddDays(-3);
+            foreach (JobRecord previous in storedByKey.Values
+                .Where(IsUnprocessedRecommendation)
+                .Where(job => !job.LastDetailCheckedUtc.HasValue || job.LastDetailCheckedUtc.Value < recommendationDue)
+                .OrderBy(job => job.LastDetailCheckedUtc ?? DateTime.MinValue)
+                .ThenBy(job => job.FirstObservedUtc)
+                .ThenBy(job => job.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase))
+            {
+                JobRecord current;
+                JobRecord candidate = listedByKey.TryGetValue(GetStableKey(previous), out current) ? current : previous;
+                if (IsOldDetailCandidate(candidate, settings)) AddDetailTarget(targets, selectedKeys, candidate);
+            }
 
             foreach (JobRecord job in listed.OrderBy(x => x.FirstObservedUtc).ThenBy(x => x.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase))
             {
@@ -501,30 +514,6 @@ namespace Tool17
                 if (HasCardInfoChanged(job, previous)) AddDetailTarget(targets, selectedKeys, job);
             }
 
-            if (periodicLimit <= 0) return targets;
-            DateTime oldestDue = nowUtc.AddDays(-7);
-            List<JobRecord> periodic = stored
-                .GroupBy(GetStableKey, StringComparer.OrdinalIgnoreCase)
-                .Select(x => x.First())
-                .Where(x => !selectedKeys.Contains(GetStableKey(x)))
-                .Where(x =>
-                {
-                    DateTime? checkedUtc = GetEffectiveDetailCheckUtc(x);
-                    return checkedUtc.HasValue ? checkedUtc.Value <= oldestDue : IsVerifiedDetail(x);
-                })
-                .Select(x => new
-                {
-                    Stored = x,
-                    Candidate = listedByKey.ContainsKey(GetStableKey(x)) ? listedByKey[GetStableKey(x)] : x
-                })
-                .Where(x => IsOldDetailCandidate(x.Candidate, settings) && !selectedKeys.Contains(GetStableKey(x.Candidate)))
-                .OrderBy(x => GetEffectiveDetailCheckUtc(x.Stored).HasValue ? GetEffectiveDetailCheckUtc(x.Stored).Value : DateTime.MinValue)
-                .ThenBy(x => x.Stored.FirstObservedUtc)
-                .ThenBy(x => x.Stored.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase)
-                .Take(periodicLimit)
-                .Select(x => x.Candidate)
-                .ToList();
-            foreach (JobRecord job in periodic) AddDetailTarget(targets, selectedKeys, job);
             return targets;
         }
 
@@ -532,6 +521,11 @@ namespace Tool17
         {
             if (job == null) return null;
             return job.LastDetailCheckedUtc;
+        }
+
+        public static bool IsUnprocessedRecommendation(JobRecord job)
+        {
+            return job.Decision == "recommend" && (job.Disposition ?? "none") == "none";
         }
 
         public static bool HasCardInfoChanged(JobRecord incoming, JobRecord previous)
@@ -844,6 +838,8 @@ namespace Tool17
 
         private static void MergeFields(JobRecord destination, JobRecord source)
         {
+            if (destination.LastDetailCheckedUtc.HasValue && destination.LastDetailAvailability == null)
+                destination.LastDetailAvailability = destination.Availability;
             if (!String.IsNullOrWhiteSpace(source.Title)) destination.Title = source.Title;
             if (!String.IsNullOrWhiteSpace(source.Company)) destination.Company = source.Company;
             if (source.ListingObservedThisSync)
@@ -865,6 +861,7 @@ namespace Tool17
             if (source.LastDetailCheckedUtc.HasValue)
             {
                 destination.LastDetailCheckedUtc = source.LastDetailCheckedUtc;
+                destination.LastDetailAvailability = source.LastDetailAvailability ?? source.Availability;
                 destination.DetailStatus = source.DetailStatus;
                 destination.DetailHadCurrentListing = source.DetailHadCurrentListing;
                 destination.ListingSalaryAtDetailCheck = source.ListingSalaryAtDetailCheck;

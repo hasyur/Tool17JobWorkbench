@@ -47,9 +47,9 @@ internal static class CoreRulesTests
         Run("historic detail salary supersedes stale listing salary", TestHistoricDetailSalary);
         Run("listing/detail salary conflict is kept when both were read together", TestCurrentListingDetailSalaryConflict);
         Run("reappearing card that conflicts with a prior history detail is rechecked", TestReappearingCardAfterHistoricSalaryChange);
-        Run("detail target plan reads all new and unread jobs, changed jobs, and five oldest due jobs", TestDetailTargetPlan);
+        Run("detail target plan checks due recommendations before new, unread and changed jobs", TestDetailTargetPlan);
         Run("excluded old jobs recheck on card change while blocked and offline jobs are skipped", TestExcludedOldJobRecheckEligibility);
-        Run("periodic quota fills after blacklist filtering and permits ordinary screening excludes", TestPeriodicEligibilityBeforeLimit);
+        Run("recommendations use a three-day window and ordinary old jobs are not periodically checked", TestRecommendedRecheckWindow);
         Run("duplicate cards across pages merge into one record", TestPagedCardDeduplication);
         Run("card snapshots avoid comparing a list summary with a full JD", TestCardSnapshotComparison);
         Run("offline jobs are excluded and return to active when listed again", TestOfflineAndReappearance);
@@ -397,7 +397,7 @@ internal static class CoreRulesTests
         currentCard.ListingPublishDateText = previous.ListingPublishDateText;
 
         Assert(JobRules.HasCardInfoChanged(currentCard, previous), "the reappearing 10K card conflicts with the latest independent 16K detail evidence");
-        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, UserSettings.CreateDefault());
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, UserSettings.CreateDefault());
         Assert(targets.Count == 1 && targets[0].JobId == previous.JobId,
             "a reappearing card with unchanged card snapshot must still be refreshed when its salary disagrees with the latest history detail");
     }
@@ -424,9 +424,9 @@ internal static class CoreRulesTests
             JobRules.Evaluate(old, UserSettings.CreateDefault());
             stored.Add(old);
         }
-        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, 5, UserSettings.CreateDefault());
-        Assert(targets.Count == 5, "at most five periodic old-job refreshes should be selected");
-        Assert(targets[0].JobId == "old-6" && targets[4].JobId == "old-2", "oldest detail checks should be selected first, including jobs absent from search");
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, UserSettings.CreateDefault());
+        Assert(targets.Count == 7, "all overdue recommendations should be checked, including jobs absent from search");
+        Assert(targets[0].JobId == "old-6" && targets[6].JobId == "old-0", "oldest detail checks should be selected first");
 
         List<JobRecord> visibleOldCards = new List<JobRecord>();
         foreach (JobRecord old in stored)
@@ -448,9 +448,9 @@ internal static class CoreRulesTests
             card.Decision = "recommend";
             visibleOldCards.Add(card);
         }
-        List<JobRecord> visiblePeriodic = JobRules.SelectDetailTargets(visibleOldCards, stored, now, 5, UserSettings.CreateDefault());
-        Assert(visiblePeriodic.Count == 5 && visiblePeriodic[0].JobId == "old-6" && visiblePeriodic[4].JobId == "old-2",
-            "periodic priority must sort by stored check times before mapping to current card snapshots");
+        List<JobRecord> visibleTargets = JobRules.SelectDetailTargets(visibleOldCards, stored, now, UserSettings.CreateDefault());
+        Assert(visibleTargets.Count == 7 && visibleTargets[0] == visibleOldCards[6] && visibleTargets[6] == visibleOldCards[0],
+            "recommendation priority must sort by stored check times before mapping to current card snapshots");
 
         List<JobRecord> newJobs = new List<JobRecord>();
         for (int i = 0; i < 7; i++)
@@ -462,7 +462,7 @@ internal static class CoreRulesTests
             fresh.Decision = "review";
             newJobs.Add(fresh);
         }
-        Assert(JobRules.SelectDetailTargets(newJobs, new List<JobRecord>(), now, 5, UserSettings.CreateDefault()).Count == 7, "new jobs have no five-detail limit");
+        Assert(JobRules.SelectDetailTargets(newJobs, new List<JobRecord>(), now, UserSettings.CreateDefault()).Count == 7, "new jobs should still be checked");
 
         List<JobRecord> unreadOldJobs = new List<JobRecord>();
         for (int i = 0; i < 6; i++)
@@ -474,8 +474,8 @@ internal static class CoreRulesTests
             unread.Decision = "review";
             unreadOldJobs.Add(unread);
         }
-        Assert(JobRules.SelectDetailTargets(new List<JobRecord>(), unreadOldJobs, now, 5, UserSettings.CreateDefault()).Count == 6,
-            "old unread details should be prioritized independently of the periodic five-job limit");
+        Assert(JobRules.SelectDetailTargets(new List<JobRecord>(), unreadOldJobs, now, UserSettings.CreateDefault()).Count == 6,
+            "old unread details should still be checked");
 
         JobRecord changed = GoodJob("Agent应用开发工程师 0", "预览摘要", "9-12K");
         changed.JobId = stored[0].JobId;
@@ -491,8 +491,10 @@ internal static class CoreRulesTests
         changed.ListingPublishDateText = stored[0].ListingPublishDateText;
         changed.ListingSalaryText = "9-12K";
         changed.Decision = "recommend";
-        List<JobRecord> changedTargets = JobRules.SelectDetailTargets(new List<JobRecord> { changed }, stored, now, 5, UserSettings.CreateDefault());
-        Assert(changedTargets.Count == 6 && changedTargets.Any(x => x.JobId == changed.JobId), "a changed old job is refreshed independently of the five-job periodic quota");
+        List<JobRecord> changedTargets = JobRules.SelectDetailTargets(newJobs.Concat(new[] { changed }).ToList(),
+            stored.Concat(unreadOldJobs).ToList(), now, UserSettings.CreateDefault());
+        Assert(changedTargets.Count == 20 && changedTargets[0].JobId == "old-6" && changedTargets[6] == changed,
+            "overdue recommendations must precede new and unread details, and a changed recommendation must be read only once");
 
         stored[0].LastDetailCheckedUtc = now.AddDays(-1);
         JobRecord excludedChanged = GoodJob(stored[0].Title, "列表摘要", "15-20K");
@@ -509,7 +511,7 @@ internal static class CoreRulesTests
         excludedChanged.ListingEducationText = stored[0].ListingEducationText;
         excludedChanged.ListingSummaryText = stored[0].ListingSummaryText;
         excludedChanged.ListingPublishDateText = stored[0].ListingPublishDateText;
-        List<JobRecord> excludedChangedTargets = JobRules.SelectDetailTargets(new List<JobRecord> { excludedChanged }, stored, now, 5, UserSettings.CreateDefault());
+        List<JobRecord> excludedChangedTargets = JobRules.SelectDetailTargets(new List<JobRecord> { excludedChanged }, stored, now, UserSettings.CreateDefault());
         Assert(excludedChangedTargets.Any(x => x.JobId == excludedChanged.JobId), "a salary change to an excluded range must still refresh a previously verified old job");
     }
 
@@ -545,43 +547,48 @@ internal static class CoreRulesTests
         currentCard.ListingPublishDateText = previous.ListingPublishDateText;
         JobRules.Evaluate(currentCard, UserSettings.CreateDefault());
         Assert(currentCard.Decision == "exclude", "the current card should still be excluded by ordinary salary rules (decision=" + currentCard.Decision + ", salary=" + currentCard.SalaryText + ", evidence=" + String.Join("; ", currentCard.Evidence ?? new List<string>()) + ")");
-        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, UserSettings.CreateDefault());
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, UserSettings.CreateDefault());
         Assert(targets.Count == 1 && targets[0].JobId == previous.JobId, "old-job change recheck eligibility must not inherit the initial exclude decision");
 
         UserSettings blockedSettings = UserSettings.CreateDefault();
         blockedSettings.BlockedCompanies.Add(previous.Company);
-        targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, blockedSettings);
+        targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, blockedSettings);
         Assert(!targets.Any(x => x.JobId == previous.JobId), "an explicitly blacklisted company must remain outside old-job rechecks");
 
         previous.Availability = "offline";
         currentCard.Availability = "active";
         currentCard.SalaryText = "10-12K";
         currentCard.ListingSalaryText = "10-12K";
-        targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, 5, UserSettings.CreateDefault());
+        targets = JobRules.SelectDetailTargets(new List<JobRecord> { currentCard }, new List<JobRecord> { previous }, now, UserSettings.CreateDefault());
         Assert(targets.Any(x => x.JobId == previous.JobId), "a closed old job that reappears in the current listing may be rechecked");
     }
 
-    private static void TestPeriodicEligibilityBeforeLimit()
+    private static void TestRecommendedRecheckWindow()
     {
         DateTime now = new DateTime(2026, 11, 22, 4, 0, 0, DateTimeKind.Utc);
         UserSettings settings = UserSettings.CreateDefault();
         settings.BlockedCompanies.Add("屏蔽公司有限公司");
         List<JobRecord> stored = new List<JobRecord>();
-        for (int i = 0; i < 7; i++)
+        foreach (string id in new[] { "legacy", "due", "exact", "fresh", "review", "excluded", "handled", "blocked" })
         {
-            JobRecord old = GoodJob("Agent应用开发工程师 " + i, "负责开发RAG应用。", "15K");
-            old.JobId = "periodic-exclude-" + i;
-            old.Url = "https://www.zhipin.com/job_detail/periodic-exclude-" + i + ".html";
-            old.DetailStatus = "read";
-            old.Decision = "exclude";
-            old.LastDetailCheckedUtc = now.AddDays(-(12 + i));
-            if (i < 2) old.Company = "屏蔽公司有限公司";
+            JobRecord old = GoodJob("Agent应用开发工程师 " + id, "负责开发RAG应用。", "8-12K");
+            old.JobId = id;
+            old.Url = "https://www.zhipin.com/job_detail/" + id + ".html";
+            old.Decision = "recommend";
+            old.LastDetailCheckedUtc = now.AddDays(-14);
+            if (id == "legacy") old.LastDetailCheckedUtc = null;
+            if (id == "due") old.LastDetailCheckedUtc = now.AddDays(-3).AddMinutes(-1);
+            if (id == "exact") old.LastDetailCheckedUtc = now.AddDays(-3);
+            if (id == "fresh") old.LastDetailCheckedUtc = now.AddDays(-2);
+            if (id == "review") old.Decision = "review";
+            if (id == "excluded") old.Decision = "exclude";
+            if (id == "handled") old.Disposition = "contacted";
+            if (id == "blocked") old.Company = "屏蔽公司有限公司";
             stored.Add(old);
         }
-        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, 5, settings);
-        Assert(targets.Count == 5, "periodic quota should be filled from eligible jobs after filtering blocked companies");
-        Assert(targets.All(x => x.Company != "屏蔽公司有限公司"), "blocked companies must be removed before the five-job quota is applied");
-        Assert(targets.All(x => x.Decision == "exclude"), "a normal screening exclusion must not suppress periodic offline verification");
+        List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, settings);
+        Assert(targets.Select(job => job.JobId).SequenceEqual(new[] { "legacy", "due" }),
+            "only unprocessed recommendations older than three days or without a timestamp should be rechecked based on age");
     }
 
     private static void TestCardSnapshotComparison()
@@ -611,7 +618,9 @@ internal static class CoreRulesTests
     private static void TestOfflineAndReappearance()
     {
         JobRecord job = GoodJob("Agent应用开发工程师", "负责构建RAG知识库应用并集成大模型。", "8-12K");
+        DateTime now = DateTime.UtcNow;
         job.Availability = "offline";
+        job.LastDetailCheckedUtc = now.AddDays(-1);
         job.Disposition = "reviewed";
         JobRules.Evaluate(job, UserSettings.CreateDefault());
         Assert(job.Decision == "exclude" && ContainsEvidence(job, "已下线"), "explicitly offline jobs must not remain recommendable");
@@ -620,11 +629,18 @@ internal static class CoreRulesTests
         JobRecord listed = GoodJob(job.Title, job.Description, job.SalaryText);
         listed.JobId = job.JobId;
         listed.Availability = "active";
-        listed.DetailStatus = "read";
-        listed.LastDetailCheckedUtc = DateTime.UtcNow;
+        listed.DetailStatus = "preview";
         List<JobRecord> records = new List<JobRecord> { job };
-        JobRules.MergeBatch(records, new List<JobRecord> { listed }, DateTime.UtcNow, UserSettings.CreateDefault());
+        JobRules.MergeBatch(records, new List<JobRecord> { listed }, now, UserSettings.CreateDefault());
+        Assert(job.Availability == "active" && job.LastDetailAvailability == "offline" && job.LastDetailCheckedUtc == now.AddDays(-1),
+            "a list card alone must not turn the old offline check into a passed detail check");
+
+        listed.DetailStatus = "read";
+        listed.LastDetailCheckedUtc = now;
+        listed.LastDetailAvailability = "active";
+        JobRules.MergeBatch(records, new List<JobRecord> { listed }, now, UserSettings.CreateDefault());
         Assert(job.Availability == "active" && job.Decision == "recommend", "a job that reappears in current search results should return to active screening");
+        Assert(job.LastDetailAvailability == "active" && job.LastDetailCheckedUtc == now, "a passed check should replace the old offline result and time");
         Assert(job.Disposition == "reviewed", "reappearance must preserve manual disposition");
     }
 

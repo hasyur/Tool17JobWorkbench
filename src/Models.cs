@@ -102,6 +102,7 @@ namespace Tool17
         [DataMember(Order = 37)] public string ListingEducationText { get; set; }
         [DataMember(Order = 38)] public string ListingSummaryText { get; set; }
         [DataMember(Order = 39)] public string ListingPublishDateText { get; set; }
+        [DataMember(Order = 40, EmitDefaultValue = false)] public string LastDetailAvailability { get; set; }
         [IgnoreDataMember] public bool ListingObservedThisSync { get; set; }
 
         public JobRecord()

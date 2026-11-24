@@ -16,7 +16,6 @@ namespace Tool17
 {
     public sealed partial class WorkbenchForm
     {
-        private const int PeriodicDetailCheckLimit = 5;
         private bool _browserReady;
         private string _collectorScript;
         private string _expectedNavigationUrl;
@@ -236,7 +235,7 @@ namespace Tool17
                 List<JobRecord> staged = new List<JobRecord>();
                 JobRules.MergeBatch(staged, rawBatch, syncStartedUtc, settings);
                 List<JobRecord> detailTargets = JobRules.SelectDetailTargets(staged,
-                    _store.Data.Jobs ?? new List<JobRecord>(), syncStartedUtc, PeriodicDetailCheckLimit, settings);
+                    _store.Data.Jobs ?? new List<JobRecord>(), syncStartedUtc, settings);
                 HashSet<string> listedKeys = new HashSet<string>(staged.Select(JobRules.GetStableKey), StringComparer.OrdinalIgnoreCase);
                 List<JobRecord> historyDetailUpdates = new List<JobRecord>();
                 Dictionary<string, DateTime> historySeenTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
@@ -273,6 +272,7 @@ namespace Tool17
                     if (detail.State == "offline" && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl))
                     {
                         candidate.Availability = "offline";
+                        candidate.LastDetailAvailability = "offline";
                         candidate.LastDetailCheckedUtc = DateTime.UtcNow;
                         JobRules.Evaluate(candidate, settings);
                         offlineCount++;
@@ -297,6 +297,7 @@ namespace Tool17
                         throw new SyncPauseException("详情页地址与原职位链接不一致；本轮已停止并保留旧结果。");
                     }
                     MergeDetail(candidate, details, hasCurrentListing);
+                    candidate.LastDetailAvailability = "active";
                     candidate.LastDetailCheckedUtc = DateTime.UtcNow;
                     candidate.DetailHadCurrentListing = hasCurrentListing;
                     candidate.ListingSalaryAtDetailCheck = hasCurrentListing ? candidate.ListingSalaryText : String.Empty;
@@ -596,6 +597,7 @@ namespace Tool17
                 ListingSalaryText = source.ListingSalaryText,
                 DetailSalaryText = source.DetailSalaryText,
                 LastDetailCheckedUtc = source.LastDetailCheckedUtc,
+                LastDetailAvailability = source.LastDetailAvailability,
                 Availability = source.Availability,
                 DetailHadCurrentListing = source.DetailHadCurrentListing,
                 ListingSalaryAtDetailCheck = source.ListingSalaryAtDetailCheck,
