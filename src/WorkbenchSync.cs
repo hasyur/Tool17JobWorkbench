@@ -209,7 +209,9 @@ namespace Tool17
                         foreach (CapturedJob capture in result.Jobs)
                         {
                             JobRecord record = CreateRecord(capture, term, syncStartedUtc);
-                            if (record != null) rawBatch.Add(record);
+                            if (record == null) continue;
+                            JobRules.ObserveRecruiterActivity(record, capture.RecruiterActivityText, result.ObservedUtc);
+                            rawBatch.Add(record);
                         }
 
                         if (String.IsNullOrWhiteSpace(result.NextPageUrl))
@@ -297,6 +299,7 @@ namespace Tool17
                         throw new SyncPauseException("详情页地址与原职位链接不一致；本轮已停止并保留旧结果。");
                     }
                     MergeDetail(candidate, details, hasCurrentListing);
+                    JobRules.ObserveRecruiterActivity(candidate, details.RecruiterActivityText, detail.ObservedUtc);
                     candidate.LastDetailAvailability = "active";
                     candidate.LastDetailCheckedUtc = DateTime.UtcNow;
                     candidate.DetailHadCurrentListing = hasCurrentListing;
@@ -371,12 +374,14 @@ namespace Tool17
 
         private void ScheduleTimer_Tick(object sender, EventArgs e)
         {
+            DateTime nowUtc = DateTime.UtcNow;
+            if (JobRules.GetChinaDate(nowUtc) != _activityViewsDate) RefreshActivityViews(nowUtc);
             if (_isSyncing || _store == null || _store.Data == null || _store.Data.Settings == null || _store.Data.SyncPaused) return;
             if (!_store.Data.Settings.AutoSync || !_store.Data.LastSyncUtc.HasValue) return;
             DateTime scheduleBase = _store.Data.LastSyncAttemptUtc.HasValue && _store.Data.LastSyncAttemptUtc.Value > _store.Data.LastSyncUtc.Value
                 ? _store.Data.LastSyncAttemptUtc.Value : _store.Data.LastSyncUtc.Value;
             DateTime due = scheduleBase.AddHours(_store.Data.Settings.SyncIntervalHours);
-            if (DateTime.UtcNow >= due)
+            if (nowUtc >= due)
             {
                 Task ignored = StartSyncAsync(false);
             }
@@ -495,6 +500,7 @@ namespace Tool17
         private async Task<CollectorResult> ReadCurrentPageAsync()
         {
             string json = await _browser.CoreWebView2.ExecuteScriptAsync(_collectorScript);
+            DateTime observedUtc = DateTime.UtcNow;
             if (String.IsNullOrWhiteSpace(json) || json == "null")
                 throw new InvalidDataException("页面采集脚本没有返回结果");
             DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(CollectorResult));
@@ -502,6 +508,7 @@ namespace Tool17
             {
                 CollectorResult result = serializer.ReadObject(stream) as CollectorResult;
                 if (result == null || String.IsNullOrWhiteSpace(result.State)) throw new InvalidDataException("无法读取页面采集状态");
+                result.ObservedUtc = observedUtc;
                 return result;
             }
         }
@@ -598,6 +605,8 @@ namespace Tool17
                 DetailSalaryText = source.DetailSalaryText,
                 LastDetailCheckedUtc = source.LastDetailCheckedUtc,
                 LastDetailAvailability = source.LastDetailAvailability,
+                RecruiterActivityText = source.RecruiterActivityText,
+                RecruiterActivityObservedUtc = source.RecruiterActivityObservedUtc,
                 Availability = source.Availability,
                 DetailHadCurrentListing = source.DetailHadCurrentListing,
                 ListingSalaryAtDetailCheck = source.ListingSalaryAtDetailCheck,

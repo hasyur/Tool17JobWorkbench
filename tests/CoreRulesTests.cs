@@ -57,6 +57,8 @@ internal static class CoreRulesTests
         Run("same job ID merges while preserving first-seen and disposition", TestSameIdMerge);
         Run("different IDs retain separate records but share suspected group key", TestNearDuplicateKey);
         Run("China date boundary uses local calendar", TestChinaDateBoundary);
+        Run("recruiter activity matches only supported windows across China midnight", TestRecruiterActivityWindow);
+        Run("recruiter activity merge preserves the label and its own observation across reopen", TestRecruiterActivityMergeAndPersistence);
         Console.WriteLine("PASS " + _passed + " core cases; exit code " + Environment.ExitCode);
     }
 
@@ -705,6 +707,82 @@ internal static class CoreRulesTests
         DateTime first = new DateTime(2026, 11, 12, 16, 30, 0, DateTimeKind.Utc);
         DateTime now = new DateTime(2026, 11, 12, 17, 0, 0, DateTimeKind.Utc);
         Assert(JobRules.IsChinaToday(first, now), "timestamps on the same China calendar date should match");
+    }
+
+    private static void TestRecruiterActivityWindow()
+    {
+        DateTime beforeMidnight = new DateTime(2026, 12, 2, 15, 59, 0, DateTimeKind.Utc);
+        DateTime afterMidnight = beforeMidnight.AddMinutes(2);
+        JobRecord job = new JobRecord();
+        Assert(JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.Any, beforeMidnight), "existing jobs remain visible with no activity filter");
+        Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, beforeMidnight), "missing activity is not evidence");
+
+        foreach (string label in new[] { "刚刚活跃", "今日活跃", "今天活跃", "在线" })
+        {
+            JobRules.ObserveRecruiterActivity(job, label, beforeMidnight);
+            Assert(JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.Today, beforeMidnight), "a current same-day label qualifies today");
+            Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.Today, afterMidnight), "the current day follows China midnight");
+            Assert(JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, afterMidnight.AddDays(1)), "a known calendar day qualifies through two following days");
+            Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, afterMidnight.AddDays(2)), "a known calendar day falls out on the third following day");
+        }
+
+        foreach (string label in new[] { "昨日活跃", "昨天活跃" })
+        {
+            JobRules.ObserveRecruiterActivity(job, label, beforeMidnight);
+            Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.Today, beforeMidnight), "a previous-day label never qualifies today");
+            Assert(JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, afterMidnight), "a previous-day label still qualifies the day after observation");
+            Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, afterMidnight.AddDays(1)), "a previous-day label falls out two days after observation");
+        }
+
+        JobRules.ObserveRecruiterActivity(job, "3 日内活跃", beforeMidnight);
+        Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.Today, beforeMidnight), "three-day labels do not prove today's activity");
+        Assert(JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, beforeMidnight), "BOSS's three-day bucket qualifies on the observation date");
+        Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, afterMidnight), "BOSS's broad bucket does not prove the next day's rolling window");
+        Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, beforeMidnight.AddMinutes(-1)), "a future observation must not qualify");
+        foreach (string label in new[] { "本周活跃", "本月活跃", "今晨进入招聘页面" })
+        {
+            JobRules.ObserveRecruiterActivity(job, label, beforeMidnight);
+            Assert(!JobRules.MatchesRecruiterActivity(job, RecruiterActivityFilter.LastThreeDays, beforeMidnight), "unsupported and broader labels do not qualify");
+        }
+    }
+
+    private static void TestRecruiterActivityMergeAndPersistence()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "Tool17-recruiter-activity-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            DateTime earlier = new DateTime(2026, 12, 2, 15, 59, 0, DateTimeKind.Utc);
+            DateTime latest = earlier.AddMinutes(20);
+            WorkbenchStore store = new WorkbenchStore(path);
+            JobRecord existing = GoodJob("Agent应用开发", "开发RAG知识库应用", "8-12K");
+            existing.JobId = "recruiter-activity";
+            existing.FirstObservedUtc = earlier.AddDays(-1);
+            existing.LastSeenUtc = existing.FirstObservedUtc;
+            store.Data.Jobs.Add(existing);
+            store.Save();
+            store = WorkbenchStore.Open(path);
+            Assert(!store.Data.Jobs[0].RecruiterActivityObservedUtc.HasValue, "legacy records reopen with optional activity fields unset");
+
+            existing = store.Data.Jobs[0];
+            existing.Disposition = "contacted";
+            JobRecord first = new JobRecord { JobId = existing.JobId };
+            JobRecord replacement = new JobRecord { JobId = existing.JobId };
+            JobRecord missing = new JobRecord { JobId = existing.JobId };
+            JobRules.ObserveRecruiterActivity(first, "今日活跃", earlier);
+            JobRules.ObserveRecruiterActivity(replacement, "3 日内活跃", latest);
+            JobRules.MergeBatch(store.Data.Jobs, new List<JobRecord> { first, replacement, first, missing }, latest.AddMinutes(4), store.Data.Settings);
+            store.Save();
+
+            JobRecord reopened = WorkbenchStore.Open(path).Data.Jobs.Single();
+            Assert(reopened.RecruiterActivityText == "3 日内活跃" && reopened.RecruiterActivityObservedUtc == latest,
+                "a newer observation replaces the prior label as a pair and survives empty or older reads and persistence");
+            Assert(reopened.Disposition == "contacted", "activity does not change manual dispositions");
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".tmp");
+        }
     }
 
     private static void TestTitleExclusions()

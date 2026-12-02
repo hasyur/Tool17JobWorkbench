@@ -30,7 +30,7 @@ function node(text, options) {
     return element;
 }
 
-function makeCard(id, companyName, bossName) {
+function makeCard(id, companyName, bossName, activity) {
     const link = node("职位", { attributes: { href: "/job_detail/" + id + ".html" } });
     const fields = {
         "a[href*='/job_detail/']": [link],
@@ -41,6 +41,7 @@ function makeCard(id, companyName, bossName) {
         ".company-location": [node("厦门·湖里区")],
         ".job-info": [node("1-3年 本科")],
         ".job-card-footer .time": [node("今天")],
+        ".boss-active-time, .boss-online-tag": activity ? [activity] : [],
         ".tag-list,.job-card-footer,.job-labels,.job-tags": [node("AI应用开发")]
     };
     return node("Agent应用开发工程师 8-12K 厦门·湖里区", { queries: fields });
@@ -100,6 +101,50 @@ run("visible search pagination anchor returns same-query next URL", function () 
     assert(result.state === "ok" && result.jobs.length === 1, "expected one captured job card");
     assert(result.nextPageUrl === "https://www.zhipin.com/web/geek/jobs?city=101230200&query=AI&page=2", "expected the visible next link");
     assert(result.jobs[0].company === "厦门星河有限公司", "company-name must take priority over the hiring contact name");
+});
+
+run("recruiter labels on cards stay separate from the job date and from other cards", function () {
+    const app = makeContext({
+        href: "https://www.zhipin.com/web/geek/jobs?query=AI",
+        bodyText: "今日活跃",
+        cards: [
+            makeCard("explicit", "厦门示例科技", "李女士", node("3 日内活跃")),
+            makeCard("hidden", "厦门示例公司", "张女士", node("刚刚活跃", { visible: false })),
+            makeCard("missing", "厦门示例公司", "赵先生")
+        ]
+    });
+    const jobs = app.window.Tool17Collector.readPage().jobs;
+    assert(jobs[0].recruiterActivityText === "3 日内活跃", "the original displayed activity label must be preserved");
+    assert(jobs[0].publishDateText === "今天", "job time must keep its own field");
+    assert(jobs[1].recruiterActivityText === "" && jobs[2].recruiterActivityText === "", "hidden labels and whole-page text provide no activity evidence");
+});
+
+run("detail activity is taken from the target recruiter block", function () {
+    const card = node("", { className: "job-card-wrapper" });
+    const unrelated = node("今日活跃", { parentElement: card });
+    const labels = ".job-boss-info .boss-active-time, .boss-info .boss-active-time, " +
+        ".job-boss-info .boss-online-tag, .boss-info .boss-online-tag";
+    const app = makeContext({
+        href: "https://www.zhipin.com/job_detail/target.html",
+        bodyText: "今日活跃 本周活跃",
+        documentSingle: {
+            ".job-detail": node("今日活跃"),
+            ".job-banner .name h1": node("Agent 应用开发工程师"),
+            "time": node("今日活跃")
+        },
+        documentQueries: {
+            [labels]: [unrelated],
+            ".job-boss-info, .boss-info": [node("李女士 · 招聘经理", {
+                queries: { "span": [node("今日活跃是项目统计指标"), node("本周活跃")] }
+            })]
+        }
+    });
+    const readActivity = () => app.window.Tool17Collector.readPage().jobs[0].recruiterActivityText;
+    assert(readActivity() === "本周活跃", "a complete visible fallback label in the target recruiter block is accepted");
+    app.state.documentQueries[".job-boss-info, .boss-info"] = [];
+    assert(readActivity() === "", "other cards, job time and job description provide no recruiter activity evidence");
+    app.state.documentQueries[labels].push(node("在线"));
+    assert(readActivity() === "在线", "the visible status node takes priority when available");
 });
 
 run("external pagination anchor is ignored", function () {

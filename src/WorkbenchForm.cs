@@ -18,6 +18,9 @@ namespace Tool17
         private TabControl _jobTabs;
         private readonly Dictionary<string, DataGridView> _grids = new Dictionary<string, DataGridView>();
         private readonly Dictionary<string, TabPage> _jobTabPages = new Dictionary<string, TabPage>();
+        private readonly List<ComboBox> _recruiterActivityControls = new List<ComboBox>();
+        private RecruiterActivityFilter _recruiterActivityFilter;
+        private DateTime _activityViewsDate;
         private Dictionary<string, List<DisplayEntry>> _visibleEntries = new Dictionary<string, List<DisplayEntry>>();
         private TextBox _detailsBox;
         private Label _headlineStatus;
@@ -432,17 +435,49 @@ namespace Tool17
             AddColumn(grid, "TodayText", "新增", 70, 8);
             AddColumn(grid, "TitleText", "职位", 210, 28);
             AddColumn(grid, "CompanyText", "公司", 160, 19);
+            if (HasRecruiterActivityFilter(filter)) AddColumn(grid, "RecruiterActivityDisplay", "HR 最近活跃", 125, 17);
             AddColumn(grid, "SalaryDisplay", "页面薪资", 110, 12);
             AddColumn(grid, "ExperienceDisplay", "工作经验", 90, 10);
             AddColumn(grid, "LocationDisplay", "地点", 140, 16);
             AddColumn(grid, "HiringCheckDisplay", "招聘核验", 180, 22);
             AddColumn(grid, "DecisionDisplay", "筛选结果", 110, 12);
             AddColumn(grid, "DuplicateText", "同岗", 84, 8);
-            grid.SelectionChanged += delegate { if (_jobTabs.SelectedTab == page) ShowSelectedEntry(); };
-            page.Controls.Add(grid);
+            grid.CurrentCellChanged += delegate { if (_jobTabs.SelectedTab == page) ShowSelectedEntry(); };
+            page.Controls.Add(HasRecruiterActivityFilter(filter) ? BuildRecruiterActivityTab(grid) : (Control)grid);
             _jobTabs.TabPages.Add(page);
             _grids.Add(filter, grid);
             _jobTabPages.Add(filter, page);
+        }
+
+        private static bool HasRecruiterActivityFilter(string filter)
+        {
+            return filter == "today" || filter == "recommend";
+        }
+
+        private Control BuildRecruiterActivityTab(DataGridView grid)
+        {
+            TableLayoutPanel layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            FlowLayoutPanel bar = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            Label label = new Label { Text = "HR 最近活跃", AutoSize = true, Margin = new Padding(4, 6, 7, 0) };
+            ComboBox picker = new ComboBox { AccessibleName = label.Text, DropDownStyle = ComboBoxStyle.DropDownList, Width = 125 };
+            picker.Items.AddRange(new[] { "不限", "今日活跃", "3 日内活跃" });
+            picker.SelectedIndex = (int)_recruiterActivityFilter;
+            picker.SelectedIndexChanged += delegate
+            {
+                if (picker.SelectedIndex < 0 || picker.SelectedIndex == (int)_recruiterActivityFilter) return;
+                _recruiterActivityFilter = (RecruiterActivityFilter)picker.SelectedIndex;
+                foreach (ComboBox control in _recruiterActivityControls)
+                    control.SelectedIndex = picker.SelectedIndex;
+                RefreshActivityViews(DateTime.UtcNow);
+            };
+            _recruiterActivityControls.Add(picker);
+            bar.Controls.Add(label);
+            bar.Controls.Add(picker);
+            layout.Controls.Add(bar, 0, 0);
+            layout.Controls.Add(grid, 0, 1);
+            return layout;
         }
 
         private void AddColumn(DataGridView grid, string property, string caption, int width, int fill)
@@ -516,14 +551,25 @@ namespace Tool17
 
         private void RefreshAllViews()
         {
-            foreach (string filter in _grids.Keys.ToList()) RefreshGrid(filter);
+            DateTime nowUtc = DateTime.UtcNow;
+            _activityViewsDate = JobRules.GetChinaDate(nowUtc);
+            foreach (string filter in _grids.Keys.ToList()) RefreshGrid(filter, nowUtc);
             UpdateCounts();
             ShowSelectedEntry();
         }
 
-        private void RefreshGrid(string filter)
+        private void RefreshActivityViews(DateTime nowUtc)
         {
-            List<JobRecord> records = (_store.Data.Jobs ?? new List<JobRecord>()).Where(x => MatchesFilter(x, filter)).ToList();
+            _activityViewsDate = JobRules.GetChinaDate(nowUtc);
+            RefreshGrid("today", nowUtc, true);
+            RefreshGrid("recommend", nowUtc, true);
+            UpdateCounts();
+            ShowSelectedEntry();
+        }
+
+        private void RefreshGrid(string filter, DateTime nowUtc, bool keepSelection = false)
+        {
+            List<JobRecord> records = (_store.Data.Jobs ?? new List<JobRecord>()).Where(x => MatchesFilter(x, filter, nowUtc)).ToList();
             Dictionary<string, List<JobRecord>> groups = new Dictionary<string, List<JobRecord>>(StringComparer.OrdinalIgnoreCase);
             foreach (JobRecord job in records)
             {
@@ -537,8 +583,15 @@ namespace Tool17
                 }
                 group.Add(job);
             }
-            List<DisplayEntry> entries = groups.Values.Select(x => new DisplayEntry(x, _store.Data.Settings,
-                x.Select(GetCanonicalFirstSeen).Min())).ToList();
+            RecruiterActivityFilter activityFilter = HasRecruiterActivityFilter(filter) ? _recruiterActivityFilter : RecruiterActivityFilter.Any;
+            List<DisplayEntry> entries = new List<DisplayEntry>();
+            foreach (List<JobRecord> group in groups.Values)
+            {
+                JobRecord primary = group.Where(x => JobRules.MatchesRecruiterActivity(x, activityFilter, nowUtc))
+                    .OrderByDescending(x => x.DetailStatus == "read").ThenByDescending(x => (x.Description ?? String.Empty).Length).FirstOrDefault();
+                if (primary != null)
+                    entries.Add(new DisplayEntry(group, primary, _store.Data.Settings, group.Select(GetCanonicalFirstSeen).Min(), nowUtc));
+            }
             entries = entries.OrderByDescending(x => x.IsRecommended)
                 .ThenByDescending(x => x.IsNewToday)
                 .ThenByDescending(x => x.EffectiveFirstSeenUtc)
@@ -547,6 +600,7 @@ namespace Tool17
                 .ToList();
             _visibleEntries[filter] = entries;
             DataGridView grid = _grids[filter];
+            DisplayEntry priorEntry = keepSelection && grid.CurrentRow != null ? grid.CurrentRow.DataBoundItem as DisplayEntry : null;
             grid.DataSource = new BindingList<DisplayEntry>(entries);
             foreach (DataGridViewRow row in grid.Rows)
             {
@@ -555,16 +609,17 @@ namespace Tool17
                 if (entry.Primary.Decision == "recommend") row.DefaultCellStyle.ForeColor = Color.FromArgb(25, 91, 65);
                 else if (entry.Primary.Decision == "review") row.DefaultCellStyle.ForeColor = Color.FromArgb(131, 88, 18);
                 else row.DefaultCellStyle.ForeColor = Color.FromArgb(115, 120, 129);
+                if (priorEntry != null && entry.Members.Contains(priorEntry.Primary)) grid.CurrentCell = row.Cells[0];
             }
             _jobTabPages[filter].Text = GetFilterCaption(filter) + " (" + entries.Count + ")";
         }
 
-        private bool MatchesFilter(JobRecord job, string filter)
+        private bool MatchesFilter(JobRecord job, string filter, DateTime nowUtc)
         {
             string decision = job.Decision ?? "review";
             string disposition = job.Disposition ?? "none";
             if (filter == "offline") return "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
-            if (filter == "today") return JobRules.IsUnprocessedRecommendation(job) && JobRules.IsChinaToday(GetCanonicalFirstSeen(job), DateTime.UtcNow);
+            if (filter == "today") return JobRules.IsUnprocessedRecommendation(job) && JobRules.IsChinaToday(GetCanonicalFirstSeen(job), nowUtc);
             if (filter == "recommend") return JobRules.IsUnprocessedRecommendation(job);
             if (filter == "review") return decision == "review" && disposition == "none";
             if (filter == "exclude") return decision == "exclude" && disposition == "none" && !"offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
@@ -620,18 +675,29 @@ namespace Tool17
             UpdateCompanyBlockButton();
             if (_selectedEntry == null)
             {
+                if (HasRecruiterActivityFilter(filter) && _recruiterActivityFilter != RecruiterActivityFilter.Any)
+                {
+                    _detailsBox.Text = "没有符合当前 HR 活跃条件的岗位。可切回“不限”查看全部结果。";
+                    return;
+                }
                 _detailsBox.Text = filter == "today"
                     ? "今天还没有符合条件且完成详情核验的新增职位。\r\n\r\n新结果会按 BOSS 页面首次观察时间记录；未显示具体发布日期时会明确显示“未知”。"
                     : "选择一条职位，查看筛选依据、首次观察时间和原始职位链接。";
                 return;
             }
             List<string> lines = new List<string>();
+            DateTime nowUtc = DateTime.UtcNow;
             if (_selectedEntry.Members.Count > 1)
                 lines.Add("疑似重复组：公司、职位标题和城市相同；保留 " + _selectedEntry.Members.Count + " 条原始记录及链接，需人工确认是否为重复招聘。\r\n");
-            foreach (JobRecord job in _selectedEntry.Members)
+            IEnumerable<JobRecord> detailMembers = _selectedEntry.Members;
+            if (HasRecruiterActivityFilter(filter) && _recruiterActivityFilter != RecruiterActivityFilter.Any)
+                detailMembers = detailMembers.OrderByDescending(x => x == _selectedEntry.Primary);
+            foreach (JobRecord job in detailMembers)
             {
                 lines.Add("职位：" + (job.Title ?? "未读取"));
                 lines.Add("公司：" + (job.Company ?? "未读取"));
+                lines.Add("HR 最近活跃：" + FormatRecruiterActivity(job, nowUtc) + (job.RecruiterActivityObservedUtc.HasValue
+                    ? "（观察于 " + FormatChinaTime(job.RecruiterActivityObservedUtc.Value) + "，北京时间）" : String.Empty));
                 lines.Add("页面薪资：" + FormatSalary(job.SalaryText));
                 lines.Add("工作经验：" + FormatExperience(job.Experience));
                 lines.Add("地点：" + (String.IsNullOrWhiteSpace(job.LocationText) ? job.City ?? "未读取" : job.LocationText));
@@ -863,12 +929,6 @@ namespace Tool17
             if (showDialog) MessageBox.Show(this, message, "更新状态", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        private void UpdateCountsOnly()
-        {
-            UpdateCounts();
-            RefreshGrid("today");
-        }
-
         private string DecisionLabel(JobRecord job)
         {
             if (job != null && "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase)) return "已下线";
@@ -888,6 +948,13 @@ namespace Tool17
             if ("active".Equals(checkedAvailability, StringComparison.OrdinalIgnoreCase)) return "在招 · " + time;
             if ("offline".Equals(checkedAvailability, StringComparison.OrdinalIgnoreCase)) return "待复查 · " + time;
             return "已核验 · " + time;
+        }
+
+        private static string FormatRecruiterActivity(JobRecord job, DateTime nowUtc)
+        {
+            if (String.IsNullOrWhiteSpace(job.RecruiterActivityText) || !job.RecruiterActivityObservedUtc.HasValue) return "未获取";
+            return job.RecruiterActivityText + (JobRules.IsChinaToday(job.RecruiterActivityObservedUtc.Value, nowUtc)
+                ? String.Empty : " · 旧记录");
         }
 
         private string DispositionLabel(string disposition)
@@ -952,6 +1019,7 @@ namespace Tool17
             public string ExperienceDisplay { get; private set; }
             public string LocationDisplay { get; private set; }
             public string HiringCheckDisplay { get; private set; }
+            public string RecruiterActivityDisplay { get; private set; }
             public string DecisionDisplay { get; private set; }
             public string DuplicateText { get; private set; }
             public bool IsRecommended { get; private set; }
@@ -959,13 +1027,13 @@ namespace Tool17
             public int QueryOrder { get; private set; }
             public DateTime EffectiveFirstSeenUtc { get; private set; }
 
-            public DisplayEntry(List<JobRecord> members, UserSettings settings, DateTime effectiveFirstSeenUtc)
+            public DisplayEntry(List<JobRecord> members, JobRecord primary, UserSettings settings, DateTime effectiveFirstSeenUtc, DateTime nowUtc)
             {
                 Members = members;
-                Primary = members.OrderByDescending(x => x.DetailStatus == "read").ThenByDescending(x => (x.Description ?? String.Empty).Length).First();
+                Primary = primary;
                 IsRecommended = Primary.Decision == "recommend";
                 EffectiveFirstSeenUtc = effectiveFirstSeenUtc;
-                IsNewToday = JobRules.IsChinaToday(effectiveFirstSeenUtc, DateTime.UtcNow);
+                IsNewToday = JobRules.IsChinaToday(effectiveFirstSeenUtc, nowUtc);
                 TodayText = IsNewToday ? "今日新增" : String.Empty;
                 TitleText = Primary.Title ?? "标题未读取";
                 CompanyText = Primary.Company ?? "公司未读取";
@@ -973,6 +1041,7 @@ namespace Tool17
                 ExperienceDisplay = FormatExperience(Primary.Experience);
                 LocationDisplay = String.IsNullOrWhiteSpace(Primary.LocationText) ? Primary.City ?? "地点未读取" : Primary.LocationText;
                 HiringCheckDisplay = FormatHiringCheck(Primary);
+                RecruiterActivityDisplay = FormatRecruiterActivity(Primary, nowUtc);
                 DecisionDisplay = "offline".Equals(Primary.Availability, StringComparison.OrdinalIgnoreCase) ? "已下线" :
                     Primary.Decision == "recommend" ? "符合条件" : Primary.Decision == "exclude" ? "已排除" : "待核实";
                 DuplicateText = members.Count > 1 ? "疑似重复 ×" + members.Count : String.Empty;

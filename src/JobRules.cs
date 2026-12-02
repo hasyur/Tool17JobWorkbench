@@ -24,6 +24,7 @@ namespace Tool17
         private static readonly Regex FixedPay = new Regex("(?:无责底薪|底薪|固定薪资|固定工资|保底薪资|保底工资)[^\\d]{0,12}(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?(?:\\s*[/／]\\s*(?:小时|时|天|日))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex BossSalaryDigits = new Regex("[\uE031-\uE03A]");
         private static readonly Regex PrivateUseCharacters = new Regex("[\uE000-\uF8FF]");
+        private static readonly TimeZoneInfo ChinaTimeZone = GetChinaTimeZone();
 
         public static void Evaluate(JobRecord job, UserSettings settings)
         {
@@ -634,11 +635,46 @@ namespace Tool17
 
         public static bool IsChinaToday(DateTime utc, DateTime nowUtc)
         {
-            TimeZoneInfo zone;
-            try { zone = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time"); }
-            catch { zone = TimeZoneInfo.Utc; }
-            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone).Date ==
-                   TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc), zone).Date;
+            return GetChinaDate(utc) == GetChinaDate(nowUtc);
+        }
+
+        public static DateTime GetChinaDate(DateTime utc)
+        {
+            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), ChinaTimeZone).Date;
+        }
+
+        private static TimeZoneInfo GetChinaTimeZone()
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById("China Standard Time"); }
+            catch (TimeZoneNotFoundException)
+            {
+                return TimeZoneInfo.CreateCustomTimeZone("UTC+08", TimeSpan.FromHours(8), "UTC+08", "UTC+08");
+            }
+        }
+
+        public static bool MatchesRecruiterActivity(JobRecord job, RecruiterActivityFilter filter, DateTime nowUtc)
+        {
+            if (filter == RecruiterActivityFilter.Any) return true;
+            if (String.IsNullOrWhiteSpace(job.RecruiterActivityText) || !job.RecruiterActivityObservedUtc.HasValue ||
+                job.RecruiterActivityObservedUtc.Value > nowUtc) return false;
+
+            int age = (GetChinaDate(nowUtc) - GetChinaDate(job.RecruiterActivityObservedUtc.Value)).Days;
+            string label = job.RecruiterActivityText.Replace(" ", String.Empty);
+            bool dayOfObservation = label == "刚刚活跃" || label == "今日活跃" || label == "今天活跃" || label == "在线";
+            if (filter == RecruiterActivityFilter.Today) return age == 0 && dayOfObservation;
+
+            // Today and yesterday labels identify a calendar date. A BOSS three-day bucket
+            // does not say which day it refers to, so it expires at the next China date.
+            bool dayBeforeObservation = label == "昨日活跃" || label == "昨天活跃";
+            bool threeDayBucket = label == "3日内活跃" || label == "3天内活跃";
+            return (dayOfObservation && age <= 2) || (dayBeforeObservation && age <= 1) || (threeDayBucket && age == 0);
+        }
+
+        public static void ObserveRecruiterActivity(JobRecord job, string label, DateTime observedUtc)
+        {
+            if (String.IsNullOrWhiteSpace(label) || observedUtc < job.RecruiterActivityObservedUtc) return;
+            job.RecruiterActivityText = label;
+            job.RecruiterActivityObservedUtc = observedUtc;
         }
 
         public static string NormalizeUrl(string url)
@@ -895,6 +931,8 @@ namespace Tool17
             }
             if (!String.IsNullOrWhiteSpace(source.PublishDateText)) destination.PublishDateText = source.PublishDateText;
             if (source.PublishedDateUtc.HasValue) destination.PublishedDateUtc = source.PublishedDateUtc;
+            if (source.RecruiterActivityObservedUtc.HasValue)
+                ObserveRecruiterActivity(destination, source.RecruiterActivityText, source.RecruiterActivityObservedUtc.Value);
             if (!String.IsNullOrWhiteSpace(source.Availability)) destination.Availability = source.Availability;
         }
 

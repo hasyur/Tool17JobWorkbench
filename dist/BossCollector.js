@@ -66,6 +66,28 @@
         }
         return found;
     }
+    function readRecruiterActivity(root, isDetail) {
+        var recruiters = ".job-boss-info, .boss-info";
+        var activityLabels = isDetail ? ".job-boss-info .boss-active-time, .boss-info .boss-active-time, " +
+            ".job-boss-info .boss-online-tag, .boss-info .boss-online-tag" : ".boss-active-time, .boss-online-tag";
+        var nodes = root.querySelectorAll(activityLabels);
+        for (var i = 0; i < nodes.length; i++) {
+            if (isDetail && isInUnrelatedStatusRegion(nodes[i])) continue;
+            var label = clean(nodes[i]);
+            if (label) return label;
+        }
+        var blocks = root.querySelectorAll(recruiters);
+        for (var j = 0; j < blocks.length; j++) {
+            if (isDetail && isInUnrelatedStatusRegion(blocks[j])) continue;
+            var spans = blocks[j].querySelectorAll("span");
+            for (var k = 0; k < spans.length; k++) {
+                var text = clean(spans[k]);
+                if (/^(?:在线|(?:刚刚|今天|今日|昨日|昨天|本周|本月|近期|近?\s*\d+\s*(?:小时|日|天|周|个?月|年)\s*(?:前|内))活跃)$/.test(text))
+                    return text;
+            }
+        }
+        return "";
+    }
     function readCard(card) {
         var link = card.querySelector("a[href*='/job_detail/']");
         var url = absoluteUrl(link);
@@ -90,7 +112,8 @@
             city: extractCity(location), locationText: location,
             experience: readExperience(infoText) || readExperience(cardText),
             education: educationMatch ? educationMatch[0] : "",
-            url: url, description: description, publishDateText: dateText, availability: "active"
+            url: url, description: description, publishDateText: dateText, availability: "active",
+            recruiterActivityText: readRecruiterActivity(card, false)
         };
     }
     function readDetail() {
@@ -109,7 +132,8 @@
             city: extractCity(locationText), locationText: locationText,
             experience: readExperience(meta),
             education: educationMatch ? educationMatch[0] : "",
-            url: window.location.href, description: description, publishDateText: dateText, availability: "active"
+            url: window.location.href, description: description, publishDateText: dateText, availability: "active",
+            recruiterActivityText: readRecruiterActivity(document, true)
         };
     }
     function hasExplicitOfflineMessage(text) {

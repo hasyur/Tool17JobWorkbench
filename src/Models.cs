@@ -4,6 +4,13 @@ using System.Runtime.Serialization;
 
 namespace Tool17
 {
+    public enum RecruiterActivityFilter
+    {
+        Any,
+        Today,
+        LastThreeDays
+    }
+
     [DataContract]
     public sealed class WorkbenchData
     {
@@ -103,6 +110,8 @@ namespace Tool17
         [DataMember(Order = 38)] public string ListingSummaryText { get; set; }
         [DataMember(Order = 39)] public string ListingPublishDateText { get; set; }
         [DataMember(Order = 40, EmitDefaultValue = false)] public string LastDetailAvailability { get; set; }
+        [DataMember(Order = 41, EmitDefaultValue = false)] public string RecruiterActivityText { get; set; }
+        [DataMember(Order = 42, EmitDefaultValue = false)] public DateTime? RecruiterActivityObservedUtc { get; set; }
         [IgnoreDataMember] public bool ListingObservedThisSync { get; set; }
 
         public JobRecord()
@@ -127,6 +136,7 @@ namespace Tool17
         [DataMember(Name = "nextPageUrl")] public string NextPageUrl { get; set; }
         [DataMember(Name = "canClickNextPage")] public bool CanClickNextPage { get; set; }
         [DataMember(Name = "availability")] public string Availability { get; set; }
+        [IgnoreDataMember] public DateTime ObservedUtc { get; set; }
     }
 
     [DataContract]
@@ -144,5 +154,6 @@ namespace Tool17
         [DataMember(Name = "description")] public string Description { get; set; }
         [DataMember(Name = "publishDateText")] public string PublishDateText { get; set; }
         [DataMember(Name = "availability")] public string Availability { get; set; }
+        [DataMember(Name = "recruiterActivityText")] public string RecruiterActivityText { get; set; }
     }
 }
