@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -16,6 +17,8 @@ namespace Tool17
 {
     public sealed partial class WorkbenchForm
     {
+        private const int PageReadBudgetSeconds = 20;
+        private const int PageReadPollDelayMilliseconds = 500;
         private bool _browserReady;
         private string _collectorScript;
         private string _expectedNavigationUrl;
@@ -406,15 +409,13 @@ namespace Tool17
                 string error = statusCode >= 400 ? "HTTP " + statusCode : navigation.WebErrorStatus.ToString();
                 throw new IOException("BOSS " + pageName + "打开失败（" + error + "）");
             }
-            await Task.Delay(1800, token);
-            ThrowIfExplicitHttpDenial();
-            CollectorResult result = await ReadCurrentPageAsync();
-            if (result.State == "loading" || result.State == "unsupported")
+            CollectorResult result = await WaitForPageAsync(1800,
+                page => page.State != "loading" && page.State != "unsupported", token);
+            return result ?? new CollectorResult
             {
-                await Task.Delay(2200, token);
-                result = await ReadCurrentPageAsync();
-            }
-            return result;
+                State = "unsupported",
+                Message = "网页已打开，等待 " + PageReadBudgetSeconds + " 秒后仍未识别到" + (job == null ? "职位列表。" : "职位详情。")
+            };
         }
 
         private async Task<CollectorResult> ClickNextPageAndReadAsync(string previousSignature, string currentUrl, string term, DateTime observedUtc, CancellationToken token)
@@ -422,21 +423,18 @@ namespace Tool17
             _paginationClickInProgress = true;
             try
             {
+                token.ThrowIfCancellationRequested();
+                ThrowIfExplicitHttpDenial();
                 string clicked = await _browser.CoreWebView2.ExecuteScriptAsync("window.Tool17Collector && window.Tool17Collector.clickNextPage()");
+                token.ThrowIfCancellationRequested();
+                ThrowIfExplicitHttpDenial();
                 if (!String.Equals((clicked ?? String.Empty).Trim().Trim('"'), "true", StringComparison.OrdinalIgnoreCase))
                     throw new SyncPauseException("下一页按钮已变化或不可用；本轮停止并保留旧结果。");
 
-                DateTime deadline = DateTime.UtcNow.AddSeconds(20);
                 string currentKey = PageVisitKey(currentUrl);
-                while (DateTime.UtcNow < deadline)
+                CollectorResult page = await WaitForPageAsync(PageReadPollDelayMilliseconds, result =>
                 {
-                    token.ThrowIfCancellationRequested();
-                    await Task.Delay(500, token);
-                    CollectorResult result;
-                    try { result = await ReadCurrentPageAsync(); }
-                    catch (OperationCanceledException) { throw; }
-                    catch { continue; }
-                    if (result.State == "blocked" || result.State == "empty") return result;
+                    if (result.State == "blocked") return true;
                     bool urlChanged = !String.IsNullOrWhiteSpace(result.PageUrl) &&
                         !String.Equals(PageVisitKey(result.PageUrl), currentKey, StringComparison.OrdinalIgnoreCase);
                     if (urlChanged)
@@ -445,22 +443,69 @@ namespace Tool17
                         if (!JobRules.TryValidateNextSearchPage(currentUrl, result.PageUrl, out validatedUrl))
                             throw new SyncPauseException("下一页按钮打开了不同的搜索地址；本轮停止并保留旧结果。");
                         _expectedNavigationUrl = validatedUrl;
-                        return result;
                     }
-                    if (result.State != "ok" || result.PageType != "list" || result.Jobs == null) continue;
-                    string signature = PageSignature(result.Jobs, term, observedUtc);
-                    if (!String.Equals(signature, previousSignature, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (!String.IsNullOrWhiteSpace(result.PageUrl)) _expectedNavigationUrl = result.PageUrl;
-                        return result;
-                    }
-                }
-                throw new SyncPauseException("点击可见的下一页按钮后，未能确认职位列表发生变化；本轮停止并保留旧结果。");
+                    if (result.State == "empty" || result.State == "offline" || result.State == "not_found") return true;
+                    if (result.State != "ok" || result.PageType != "list" || result.Jobs == null || result.Jobs.Count == 0) return false;
+                    // The previous cards can still be visible after the address changes.
+                    return !String.Equals(PageSignature(result.Jobs, term, observedUtc), previousSignature, StringComparison.OrdinalIgnoreCase);
+                }, token, retryReadErrors: true);
+                if (page == null)
+                    throw new SyncPauseException("点击下一页后已等待 " + PageReadBudgetSeconds + " 秒，仍未能确认职位列表发生变化。");
+                if (page.State == "ok" && !String.IsNullOrWhiteSpace(page.PageUrl)) _expectedNavigationUrl = page.PageUrl;
+                return page;
             }
             finally
             {
                 _paginationClickInProgress = false;
             }
+        }
+
+        private async Task<CollectorResult> WaitForPageAsync(int initialDelayMilliseconds, Func<CollectorResult, bool> canUsePage,
+            CancellationToken token, bool retryReadErrors = false)
+        {
+            Stopwatch elapsed = Stopwatch.StartNew();
+            TimeSpan budget = TimeSpan.FromSeconds(PageReadBudgetSeconds);
+            TimeSpan delay = TimeSpan.FromMilliseconds(initialDelayMilliseconds);
+            while (elapsed.Elapsed < budget)
+            {
+                TimeSpan remaining = budget - elapsed.Elapsed;
+                if (remaining <= TimeSpan.Zero) break;
+                await Task.Delay(delay < remaining ? delay : remaining, token);
+                delay = TimeSpan.FromMilliseconds(PageReadPollDelayMilliseconds);
+                token.ThrowIfCancellationRequested();
+                ThrowIfExplicitHttpDenial();
+                remaining = budget - elapsed.Elapsed;
+                if (remaining <= TimeSpan.Zero) break;
+
+                Task<CollectorResult> reading = ReadCurrentPageAsync();
+                using (CancellationTokenSource readTimeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    if (await Task.WhenAny(reading, Task.Delay(remaining, readTimeout.Token)) != reading)
+                    {
+                        // WebView2 script execution cannot be cancelled once it has started.
+                        Task ignored = reading.ContinueWith(faulted => { Exception error = faulted.Exception; },
+                            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                        break;
+                    }
+                    readTimeout.Cancel();
+                }
+
+                token.ThrowIfCancellationRequested();
+                ThrowIfExplicitHttpDenial();
+                CollectorResult result;
+                try { result = await reading; }
+                catch (OperationCanceledException) { throw; }
+                catch
+                {
+                    if (!retryReadErrors) throw;
+                    continue;
+                }
+                if (canUsePage(result)) return result;
+            }
+
+            token.ThrowIfCancellationRequested();
+            ThrowIfExplicitHttpDenial();
+            return null;
         }
 
         private async Task<CoreWebView2NavigationCompletedEventArgs> NavigateForSyncAsync(string url, CancellationToken token)
