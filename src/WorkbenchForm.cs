@@ -18,7 +18,6 @@ namespace Tool17
         private TabControl _jobTabs;
         private readonly Dictionary<string, DataGridView> _grids = new Dictionary<string, DataGridView>();
         private readonly Dictionary<string, TabPage> _jobTabPages = new Dictionary<string, TabPage>();
-        private readonly List<ComboBox> _recruiterActivityControls = new List<ComboBox>();
         private RecruiterActivityFilter _recruiterActivityFilter;
         private DateTime _activityViewsDate;
         private Dictionary<string, List<DisplayEntry>> _visibleEntries = new Dictionary<string, List<DisplayEntry>>();
@@ -317,6 +316,7 @@ namespace Tool17
                 ForeColor = Color.FromArgb(95, 107, 125),
                 AutoSize = true
             });
+            AddRecruiterActivityRow(grid);
 
             AddSettingHeader(grid, "职位排除");
             AddSettingRow(grid, "标题排除词（每行一个）", out _excludedTitleTermsBox);
@@ -443,7 +443,7 @@ namespace Tool17
             AddColumn(grid, "DecisionDisplay", "筛选结果", 110, 12);
             AddColumn(grid, "DuplicateText", "同岗", 84, 8);
             grid.CurrentCellChanged += delegate { if (_jobTabs.SelectedTab == page) ShowSelectedEntry(); };
-            page.Controls.Add(HasRecruiterActivityFilter(filter) ? BuildRecruiterActivityTab(grid) : (Control)grid);
+            page.Controls.Add(grid);
             _jobTabs.TabPages.Add(page);
             _grids.Add(filter, grid);
             _jobTabPages.Add(filter, page);
@@ -454,30 +454,31 @@ namespace Tool17
             return filter == "today" || filter == "recommend";
         }
 
-        private Control BuildRecruiterActivityTab(DataGridView grid)
+        private void AddRecruiterActivityRow(TableLayoutPanel grid)
         {
-            TableLayoutPanel layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            FlowLayoutPanel bar = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            Label label = new Label { Text = "HR 最近活跃", AutoSize = true, Margin = new Padding(4, 6, 7, 0) };
+            int row = grid.RowCount++;
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Label label = new Label { Text = "HR 最近活跃", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
             ComboBox picker = new ComboBox { AccessibleName = label.Text, DropDownStyle = ComboBoxStyle.DropDownList, Width = 125 };
             picker.Items.AddRange(new[] { "不限", "今日活跃", "3 日内活跃" });
             picker.SelectedIndex = (int)_recruiterActivityFilter;
             picker.SelectedIndexChanged += delegate
             {
-                if (picker.SelectedIndex < 0 || picker.SelectedIndex == (int)_recruiterActivityFilter) return;
+                if (picker.SelectedIndex < 0) return;
                 _recruiterActivityFilter = (RecruiterActivityFilter)picker.SelectedIndex;
-                foreach (ComboBox control in _recruiterActivityControls)
-                    control.SelectedIndex = picker.SelectedIndex;
                 RefreshActivityViews(DateTime.UtcNow);
             };
-            _recruiterActivityControls.Add(picker);
-            bar.Controls.Add(label);
+            FlowLayoutPanel bar = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
             bar.Controls.Add(picker);
-            layout.Controls.Add(bar, 0, 0);
-            layout.Controls.Add(grid, 0, 1);
-            return layout;
+            bar.Controls.Add(new Label
+            {
+                Text = "立即筛选「推荐」和「今日可聊」，本次运行有效，无需保存。",
+                AutoSize = true,
+                ForeColor = Color.FromArgb(95, 107, 125),
+                Padding = new Padding(8, 6, 0, 0)
+            });
+            grid.Controls.Add(label, 0, row);
+            grid.Controls.Add(bar, 1, row);
         }
 
         private void AddColumn(DataGridView grid, string property, string caption, int width, int fill)
@@ -677,7 +678,7 @@ namespace Tool17
             {
                 if (HasRecruiterActivityFilter(filter) && _recruiterActivityFilter != RecruiterActivityFilter.Any)
                 {
-                    _detailsBox.Text = "没有符合当前 HR 活跃条件的岗位。可切回“不限”查看全部结果。";
+                    _detailsBox.Text = "没有符合当前 HR 活跃条件的岗位。可在“搜索设置”将“HR 最近活跃”改为“不限”。";
                     return;
                 }
                 _detailsBox.Text = filter == "today"
