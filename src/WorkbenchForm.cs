@@ -435,7 +435,7 @@ namespace Tool17
             AddColumn(grid, "TodayText", "新增", 70, 8);
             AddColumn(grid, "TitleText", "职位", 210, 28);
             AddColumn(grid, "CompanyText", "公司", 160, 19);
-            if (HasRecruiterActivityFilter(filter)) AddColumn(grid, "RecruiterActivityDisplay", "HR 最近活跃", 125, 17);
+            AddColumn(grid, "RecruiterActivityDisplay", "HR 最近活跃", 125, 17);
             AddColumn(grid, "SalaryDisplay", "页面薪资", 110, 12);
             AddColumn(grid, "ExperienceDisplay", "工作经验", 90, 10);
             AddColumn(grid, "LocationDisplay", "地点", 140, 16);
