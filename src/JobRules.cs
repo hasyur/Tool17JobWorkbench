@@ -462,7 +462,7 @@ namespace Tool17
             return added;
         }
 
-        public static List<JobRecord> SelectDetailTargets(List<JobRecord> listedJobs, List<JobRecord> storedJobs, DateTime nowUtc, UserSettings settings)
+        public static List<JobRecord> SelectDetailTargets(List<JobRecord> listedJobs, List<JobRecord> storedJobs, DateTime nowUtc, UserSettings settings, bool recheckUnlistedReviews = false)
         {
             List<JobRecord> listed = (listedJobs ?? new List<JobRecord>()).Where(x => x != null).ToList();
             List<JobRecord> stored = (storedJobs ?? new List<JobRecord>()).Where(x => x != null).ToList();
@@ -513,6 +513,16 @@ namespace Tool17
                 JobRecord previous;
                 if (!storedByKey.TryGetValue(GetStableKey(job), out previous) || !IsOldDetailCandidate(job, settings)) continue;
                 if (HasCardInfoChanged(job, previous)) AddDetailTarget(targets, selectedKeys, job);
+            }
+
+            if (recheckUnlistedReviews)
+            {
+                foreach (JobRecord job in storedByKey.Values)
+                {
+                    if ((job.Decision ?? "review") != "review" || (job.Disposition ?? "none") != "none") continue;
+                    if (listedByKey.ContainsKey(GetStableKey(job)) || !IsOldDetailCandidate(job, settings)) continue;
+                    AddDetailTarget(targets, selectedKeys, job);
+                }
             }
 
             return targets;

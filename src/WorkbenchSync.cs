@@ -240,7 +240,7 @@ namespace Tool17
                 List<JobRecord> staged = new List<JobRecord>();
                 JobRules.MergeBatch(staged, rawBatch, syncStartedUtc, settings);
                 List<JobRecord> detailTargets = JobRules.SelectDetailTargets(staged,
-                    _store.Data.Jobs ?? new List<JobRecord>(), syncStartedUtc, settings);
+                    _store.Data.Jobs ?? new List<JobRecord>(), syncStartedUtc, settings, recheckUnlistedReviews: userInitiated);
                 HashSet<string> listedKeys = new HashSet<string>(staged.Select(JobRules.GetStableKey), StringComparer.OrdinalIgnoreCase);
                 List<JobRecord> historyDetailUpdates = new List<JobRecord>();
                 Dictionary<string, DateTime> historySeenTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);

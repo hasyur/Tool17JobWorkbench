@@ -50,6 +50,7 @@ internal static class CoreRulesTests
         Run("detail target plan checks due recommendations before new, unread and changed jobs", TestDetailTargetPlan);
         Run("excluded old jobs recheck on card change while blocked and offline jobs are skipped", TestExcludedOldJobRecheckEligibility);
         Run("recommendations use a three-day window and ordinary old jobs are not periodically checked", TestRecommendedRecheckWindow);
+        Run("manual updates recheck unlisted pending reviews after the usual detail checks", TestManualUnlistedReviewRecheck);
         Run("duplicate cards across pages merge into one record", TestPagedCardDeduplication);
         Run("card snapshots avoid comparing a list summary with a full JD", TestCardSnapshotComparison);
         Run("offline jobs are excluded and return to active when listed again", TestOfflineAndReappearance);
@@ -591,6 +592,40 @@ internal static class CoreRulesTests
         List<JobRecord> targets = JobRules.SelectDetailTargets(new List<JobRecord>(), stored, now, settings);
         Assert(targets.Select(job => job.JobId).SequenceEqual(new[] { "legacy", "due" }),
             "only unprocessed recommendations older than three days or without a timestamp should be rechecked based on age");
+    }
+
+    private static void TestManualUnlistedReviewRecheck()
+    {
+        DateTime now = new DateTime(2026, 12, 4, 4, 0, 0, DateTimeKind.Utc);
+        UserSettings settings = UserSettings.CreateDefault();
+        settings.BlockedCompanies.Add("屏蔽公司有限公司");
+        List<JobRecord> stored = new List<JobRecord>();
+        foreach (string id in new[] { "missing", "listed", "processed", "excluded", "blocked", "offline", "unread", "due" })
+        {
+            JobRecord job = GoodJob("AI工程师 " + id, "负责技术支持。", "8-12K");
+            job.JobId = id;
+            job.Url = "https://www.zhipin.com/job_detail/" + id + ".html";
+            job.Decision = "review";
+            job.LastDetailCheckedUtc = now.AddHours(-1);
+            if (id == "processed") job.Disposition = "reviewed";
+            if (id == "excluded") job.Decision = "exclude";
+            if (id == "blocked") job.Company = "屏蔽公司有限公司";
+            if (id == "offline") job.Availability = "offline";
+            if (id == "unread") job.DetailStatus = "preview";
+            if (id == "due")
+            {
+                job.Decision = "recommend";
+                job.LastDetailCheckedUtc = now.AddDays(-4);
+            }
+            stored.Add(job);
+        }
+        List<JobRecord> listed = new List<JobRecord> { stored.Single(job => job.JobId == "listed") };
+        List<JobRecord> automatic = JobRules.SelectDetailTargets(listed, stored, now, settings);
+        List<JobRecord> manual = JobRules.SelectDetailTargets(listed, stored, now, settings, recheckUnlistedReviews: true);
+        Assert(automatic.Select(job => job.JobId).SequenceEqual(new[] { "due", "unread" }),
+            "scheduled updates should use the existing queue");
+        Assert(manual.Select(job => job.JobId).SequenceEqual(new[] { "due", "unread", "missing" }),
+            "manual updates should add only eligible unseen reviews, keeping priorities and avoiding duplicate detail reads");
     }
 
     private static void TestCardSnapshotComparison()
