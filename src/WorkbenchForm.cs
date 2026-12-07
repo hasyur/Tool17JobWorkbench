@@ -572,7 +572,8 @@ namespace Tool17
         {
             DateTime nowUtc = DateTime.UtcNow;
             _activityViewsDate = JobRules.GetChinaDate(nowUtc);
-            foreach (string filter in _grids.Keys.ToList()) RefreshGrid(filter, nowUtc);
+            Dictionary<JobRecord, DateTime> firstSeenDates = BuildCanonicalFirstSeenDates();
+            foreach (string filter in _grids.Keys) RefreshGrid(filter, nowUtc, firstSeenDates);
             UpdateCounts();
             ShowSelectedEntry();
         }
@@ -580,18 +581,19 @@ namespace Tool17
         private void RefreshActivityViews(DateTime nowUtc)
         {
             _activityViewsDate = JobRules.GetChinaDate(nowUtc);
-            RefreshGrid("today", nowUtc, true);
-            RefreshGrid("recommend", nowUtc, true);
+            Dictionary<JobRecord, DateTime> firstSeenDates = BuildCanonicalFirstSeenDates();
+            RefreshGrid("today", nowUtc, firstSeenDates, true);
+            RefreshGrid("recommend", nowUtc, firstSeenDates, true);
             UpdateCounts();
             ShowSelectedEntry();
         }
 
-        private void RefreshGrid(string filter, DateTime nowUtc, bool keepSelection = false)
+        private void RefreshGrid(string filter, DateTime nowUtc, Dictionary<JobRecord, DateTime> firstSeenDates, bool keepSelection = false)
         {
-            List<JobRecord> records = (_store.Data.Jobs ?? new List<JobRecord>()).Where(x => MatchesFilter(x, filter, nowUtc)).ToList();
             Dictionary<string, List<JobRecord>> groups = new Dictionary<string, List<JobRecord>>(StringComparer.OrdinalIgnoreCase);
-            foreach (JobRecord job in records)
+            foreach (JobRecord job in _store.Data.Jobs ?? Enumerable.Empty<JobRecord>())
             {
+                if (job == null || !MatchesFilter(job, filter, nowUtc, firstSeenDates)) continue;
                 string near = JobRules.GetNearDuplicateKey(job);
                 string groupKey = String.IsNullOrEmpty(near) ? "single:" + JobRules.GetStableKey(job) : job.Availability + "|" + job.Decision + "|" + job.Disposition + "|" + near;
                 List<JobRecord> group;
@@ -609,7 +611,7 @@ namespace Tool17
                 JobRecord primary = group.Where(x => JobRules.MatchesRecruiterActivity(x, activityFilter, nowUtc))
                     .OrderByDescending(x => x.DetailStatus == "read").ThenByDescending(x => (x.Description ?? String.Empty).Length).FirstOrDefault();
                 if (primary != null)
-                    entries.Add(new DisplayEntry(group, primary, _store.Data.Settings, group.Select(GetCanonicalFirstSeen).Min(), nowUtc));
+                    entries.Add(new DisplayEntry(group, primary, _store.Data.Settings, group.Min(job => firstSeenDates[job]), nowUtc));
             }
             entries = entries.OrderByDescending(x => x.IsRecommended)
                 .ThenByDescending(x => x.IsNewToday)
@@ -633,12 +635,12 @@ namespace Tool17
             _jobTabPages[filter].Text = GetFilterCaption(filter) + " (" + entries.Count + ")";
         }
 
-        private bool MatchesFilter(JobRecord job, string filter, DateTime nowUtc)
+        private bool MatchesFilter(JobRecord job, string filter, DateTime nowUtc, Dictionary<JobRecord, DateTime> firstSeenDates)
         {
             string decision = job.Decision ?? "review";
             string disposition = job.Disposition ?? "none";
             if (filter == "offline") return "offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
-            if (filter == "today") return JobRules.IsUnprocessedRecommendation(job) && JobRules.IsChinaToday(GetCanonicalFirstSeen(job), nowUtc);
+            if (filter == "today") return JobRules.IsUnprocessedRecommendation(job) && JobRules.IsChinaToday(firstSeenDates[job], nowUtc);
             if (filter == "recommend") return JobRules.IsUnprocessedRecommendation(job);
             if (filter == "review") return decision == "review" && disposition == "none";
             if (filter == "exclude") return decision == "exclude" && disposition == "none" && !"offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase);
@@ -669,14 +671,20 @@ namespace Tool17
             _countsLabel.Text = "今日新增可聊 " + today + "　·　推荐 " + rec + "　·　待核实 " + review;
         }
 
-        private DateTime GetCanonicalFirstSeen(JobRecord job)
+        private Dictionary<JobRecord, DateTime> BuildCanonicalFirstSeenDates()
         {
-            string nearKey = JobRules.GetNearDuplicateKey(job);
-            if (String.IsNullOrEmpty(nearKey)) return job.FirstObservedUtc;
-            List<JobRecord> sameRole = (_store.Data.Jobs ?? new List<JobRecord>())
-                .Where(x => String.Equals(JobRules.GetNearDuplicateKey(x), nearKey, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            return sameRole.Count == 0 ? job.FirstObservedUtc : sameRole.Min(x => x.FirstObservedUtc);
+            Dictionary<JobRecord, DateTime> dates = new Dictionary<JobRecord, DateTime>();
+            // Roles share the earliest observation even when their records appear on different tabs.
+            var roles = (_store.Data.Jobs ?? Enumerable.Empty<JobRecord>())
+                .Where(job => job != null)
+                .GroupBy(JobRules.GetNearDuplicateKey, StringComparer.OrdinalIgnoreCase);
+            foreach (var role in roles)
+            {
+                DateTime? firstSeen = role.Key.Length == 0 ? (DateTime?)null : role.Min(job => job.FirstObservedUtc);
+                foreach (JobRecord job in role)
+                    dates[job] = firstSeen ?? job.FirstObservedUtc;
+            }
+            return dates;
         }
 
         private void ShowSelectedEntry()
