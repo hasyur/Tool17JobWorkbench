@@ -9,6 +9,7 @@ namespace Tool17
 {
     public static class JobRules
     {
+        public const string DetailPageNotFound = "not_found";
         public static readonly IReadOnlyList<string> ExperienceOptions = Array.AsReadOnly(new[]
         {
             "经验不限", "在校/应届", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上"
@@ -43,6 +44,8 @@ namespace Tool17
                 job.Evidence.Add("招聘状态：已下线（BOSS 页面明确提示职位已停止招聘）");
                 return;
             }
+
+            if (IsDetailPageMissing(job)) job.Evidence.Add("BOSS 职位详情页不存在，需重新核验链接");
 
             if (IsCompanyBlocked(job.Company, settings == null ? null : settings.BlockedCompanies))
             {
@@ -84,7 +87,7 @@ namespace Tool17
             }
 
             bool relevant = HasAiEvidence(title, detail, settings == null ? null : settings.SearchTerms);
-            bool needsReview = false;
+            bool needsReview = IsDetailPageMissing(job);
             if (!relevant)
             {
                 if ("read".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase))
@@ -441,7 +444,8 @@ namespace Tool17
                         current.SourceUrls.Add(incoming.Url);
                     AddDistinct(current.SourceUrls, incoming.SourceUrls);
                     AddDistinct(current.SearchTerms, incoming.SearchTerms);
-                    if (String.IsNullOrWhiteSpace(current.Url) && !String.IsNullOrWhiteSpace(incoming.Url)) current.Url = incoming.Url;
+                    if (!String.IsNullOrWhiteSpace(incoming.Url) &&
+                        (incoming.ListingObservedThisSync || String.IsNullOrWhiteSpace(current.Url))) current.Url = incoming.Url;
                 }
                 else
                 {
@@ -499,7 +503,7 @@ namespace Tool17
             {
                 JobRecord previous;
                 if (!storedByKey.TryGetValue(GetStableKey(job), out previous) || !IsNewDetailCandidate(job, settings)) continue;
-                if (!IsVerifiedDetail(previous)) AddDetailTarget(targets, selectedKeys, job);
+                if (!IsVerifiedDetail(previous) || IsDetailPageMissing(previous)) AddDetailTarget(targets, selectedKeys, job);
             }
             foreach (JobRecord job in stored)
             {
@@ -537,6 +541,17 @@ namespace Tool17
         public static bool IsUnprocessedRecommendation(JobRecord job)
         {
             return job.Decision == "recommend" && (job.Disposition ?? "none") == "none";
+        }
+
+        public static bool IsDetailPageMissing(JobRecord job)
+        {
+            return DetailPageNotFound.Equals(job.LastDetailAvailability, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void RecordMissingDetailPage(JobRecord job, DateTime checkedUtc)
+        {
+            job.LastDetailAvailability = DetailPageNotFound;
+            job.LastDetailCheckedUtc = checkedUtc;
         }
 
         public static bool HasCardInfoChanged(JobRecord incoming, JobRecord previous)
@@ -908,6 +923,10 @@ namespace Tool17
             {
                 destination.LastDetailCheckedUtc = source.LastDetailCheckedUtc;
                 destination.LastDetailAvailability = source.LastDetailAvailability ?? source.Availability;
+            }
+            bool detailRead = source.LastDetailCheckedUtc.HasValue && !IsDetailPageMissing(source);
+            if (detailRead)
+            {
                 destination.DetailStatus = source.DetailStatus;
                 destination.DetailHadCurrentListing = source.DetailHadCurrentListing;
                 destination.ListingSalaryAtDetailCheck = source.ListingSalaryAtDetailCheck;
@@ -919,9 +938,9 @@ namespace Tool17
                 else if (!String.IsNullOrWhiteSpace(destination.DetailSalaryText)) destination.SalaryText = destination.DetailSalaryText;
                 else destination.SalaryText = String.Empty;
             }
-            if (source.LastDetailCheckedUtc.HasValue && source.DetailHadCurrentListing.HasValue && !source.DetailHadCurrentListing.Value)
+            if (detailRead && source.DetailHadCurrentListing.HasValue && !source.DetailHadCurrentListing.Value)
                 destination.SalaryText = destination.DetailSalaryText ?? String.Empty;
-            else if (source.LastDetailCheckedUtc.HasValue && source.DetailHadCurrentListing.HasValue && source.DetailHadCurrentListing.Value)
+            else if (detailRead && source.DetailHadCurrentListing.HasValue && source.DetailHadCurrentListing.Value)
                 destination.SalaryText = !String.IsNullOrWhiteSpace(destination.ListingSalaryText)
                     ? destination.ListingSalaryText : destination.DetailSalaryText ?? String.Empty;
             bool sourceVerified = IsVerifiedDetail(source);

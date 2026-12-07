@@ -66,7 +66,11 @@ namespace Tool17
             RefreshAllViews();
             UpdateStatusLabels();
             Shown += async delegate { await InitializeBrowserAsync(); };
-            FormClosing += delegate { if (_scheduleTimer != null) _scheduleTimer.Stop(); };
+            FormClosing += delegate
+            {
+                if (_scheduleTimer != null) _scheduleTimer.Stop();
+                if (_openedJobCheck != null) _openedJobCheck.Cancel();
+            };
             _scheduleTimer = new System.Windows.Forms.Timer();
             _scheduleTimer.Interval = 30000;
             _scheduleTimer.Tick += ScheduleTimer_Tick;
@@ -672,7 +676,7 @@ namespace Tool17
             _contactButton.Enabled = _selectedEntry != null;
             _skipButton.Enabled = _selectedEntry != null;
             _undoButton.Enabled = _selectedEntry != null && _selectedEntry.Members.Any(x => (x.Disposition ?? "none") != "none");
-            _openJobButton.Enabled = _selectedEntry != null && !String.IsNullOrWhiteSpace(_selectedEntry.Primary.Url);
+            _openJobButton.Enabled = !_isSyncing && _selectedEntry != null && !String.IsNullOrWhiteSpace(_selectedEntry.Primary.Url);
             UpdateCompanyBlockButton();
             if (_selectedEntry == null)
             {
@@ -770,9 +774,9 @@ namespace Tool17
             _blockCompanyButton.Enabled = !_isSyncing && !String.IsNullOrWhiteSpace(company);
         }
 
-        private void OpenSelectedJob()
+        private async void OpenSelectedJob()
         {
-            if (_selectedEntry == null || String.IsNullOrWhiteSpace(_selectedEntry.Primary.Url)) return;
+            if (_isSyncing || _selectedEntry == null || String.IsNullOrWhiteSpace(_selectedEntry.Primary.Url)) return;
             if (!_browserReady || _browser.CoreWebView2 == null)
             {
                 _mainTabs.SelectedTab = _browserPage;
@@ -780,9 +784,7 @@ namespace Tool17
                 return;
             }
             _mainTabs.SelectedTab = _browserPage;
-            _expectedNavigationUrl = _selectedEntry.Primary.Url;
-            _browserAddress.Text = _selectedEntry.Primary.Url;
-            _browser.CoreWebView2.Navigate(_selectedEntry.Primary.Url);
+            await CheckOpenedJobAsync(_selectedEntry.Primary);
         }
 
         private void SaveStore(string successMessage)
@@ -914,6 +916,7 @@ namespace Tool17
             _isSyncing = syncing;
             _updateButton.Enabled = !syncing;
             _stopButton.Enabled = syncing;
+            _openJobButton.Enabled = !syncing && _selectedEntry != null && !String.IsNullOrWhiteSpace(_selectedEntry.Primary.Url);
             if (_settingsPage != null) _settingsPage.Enabled = !syncing;
             if (_browserNavigationPanel != null) _browserNavigationPanel.Enabled = !syncing;
             if (_browserAddress != null) _browserAddress.Enabled = !syncing;
@@ -943,6 +946,7 @@ namespace Tool17
             DateTime? checkedUtc = JobRules.GetEffectiveDetailCheckUtc(job);
             string time = checkedUtc.HasValue ? FormatChinaTime(checkedUtc.Value) : "时间未记录";
             if ("offline".Equals(job.Availability, StringComparison.OrdinalIgnoreCase)) return "已下线 · " + time;
+            if (JobRules.IsDetailPageMissing(job)) return "详情页不存在 · " + time;
             if (!checkedUtc.HasValue)
                 return "active".Equals(job.Availability, StringComparison.OrdinalIgnoreCase) ? "列表可见 · 待核验" : "待核验";
             string checkedAvailability = job.LastDetailAvailability ?? job.Availability;

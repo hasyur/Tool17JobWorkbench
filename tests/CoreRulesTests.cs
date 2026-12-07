@@ -54,6 +54,7 @@ internal static class CoreRulesTests
         Run("duplicate cards across pages merge into one record", TestPagedCardDeduplication);
         Run("card snapshots avoid comparing a list summary with a full JD", TestCardSnapshotComparison);
         Run("offline jobs are excluded and return to active when listed again", TestOfflineAndReappearance);
+        Run("missing detail stays pending across reopen and recovers through the latest listing link", TestMissingDetailAndRecovery);
         Run("pagination accepts only same BOSS search routes and preserves query intent", TestPaginationValidation);
         Run("same job ID merges while preserving first-seen and disposition", TestSameIdMerge);
         Run("different IDs retain separate records but share suspected group key", TestNearDuplicateKey);
@@ -679,6 +680,69 @@ internal static class CoreRulesTests
         Assert(job.Availability == "active" && job.Decision == "recommend", "a job that reappears in current search results should return to active screening");
         Assert(job.LastDetailAvailability == "active" && job.LastDetailCheckedUtc == now, "a passed check should replace the old offline result and time");
         Assert(job.Disposition == "reviewed", "reappearance must preserve manual disposition");
+    }
+
+    private static void TestMissingDetailAndRecovery()
+    {
+        DateTime now = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        UserSettings settings = UserSettings.CreateDefault();
+        JobRecord job = GoodJob("Agent应用开发工程师", "负责开发 RAG 知识库和智能体工作流", "8-12K");
+        job.JobId = "reappearing-detail";
+        job.Url = "https://www.zhipin.com/job_detail/reappearing-detail.html?source=old";
+        job.SourceUrls.Add(job.Url);
+        job.Availability = "active";
+        job.LastSeenUtc = now.AddDays(-1);
+        job.LastDetailCheckedUtc = now.AddDays(-1);
+        job.LastDetailAvailability = "active";
+        job.DetailSalaryText = "8-12K";
+        JobRules.Evaluate(job, settings);
+        Assert(JobRules.IsUnprocessedRecommendation(job), "the saved job should start in recommendations");
+
+        JobRecord card = GoodJob(job.Title, "列表摘要", "8-12K");
+        card.JobId = job.JobId;
+        card.Url = "https://www.zhipin.com/job_detail/reappearing-detail.html?source=new";
+        card.DetailStatus = "preview";
+        card.ListingObservedThisSync = true;
+        card.ListingSalaryText = "8-12K";
+        List<JobRecord> records = new List<JobRecord> { job };
+        JobRules.RecordMissingDetailPage(card, now);
+        JobRules.MergeBatch(records, new List<JobRecord> { card }, now, settings);
+        Assert(job.Decision == "review" && !JobRules.IsUnprocessedRecommendation(job) && ContainsEvidence(job, "详情页不存在"),
+            "a failed detail check should move a previously recommended job to pending review");
+        Assert(job.Availability == "active" && job.DetailStatus == "read" && job.DetailSalaryText == "8-12K" && job.Description.Contains("RAG"),
+            "a failed detail check should preserve historical detail and leave hiring status separate");
+
+        string path = Path.Combine(Path.GetTempPath(), "Tool17-MissingDetail-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            WorkbenchStore store = new WorkbenchStore(path);
+            store.Data.Settings = settings;
+            store.Data.Jobs = records;
+            store.Save();
+            records = WorkbenchStore.Open(path).Data.Jobs;
+            job = records.Single();
+            Assert(JobRules.IsDetailPageMissing(job) && job.LastDetailCheckedUtc == now && job.Decision == "review",
+                "the failed check and time should survive a restart");
+
+            card.Url = "https://www.zhipin.com/job_detail/reappearing-detail.html?source=relisted";
+            card.LastDetailCheckedUtc = null;
+            card.LastDetailAvailability = null;
+            List<JobRecord> listed = new List<JobRecord> { card };
+            Assert(JobRules.SelectDetailTargets(listed, records, now.AddHours(1), settings).Single() == card,
+                "when it is listed again, a missing detail should be rechecked through the current card");
+            JobRules.MergeBatch(records, listed, now.AddHours(1), settings);
+            Assert(job.Url == card.Url && job.SourceUrls.Count == 3 && JobRules.IsDetailPageMissing(job) && job.Decision == "review",
+                "listing a different link should refresh the open button and retain the missing state until verified");
+
+            card.Description = "负责开发 RAG 知识库和智能体工作流";
+            card.DetailStatus = "read";
+            card.LastDetailAvailability = "active";
+            card.LastDetailCheckedUtc = now.AddHours(1);
+            JobRules.MergeBatch(records, listed, now.AddHours(1), settings);
+            Assert(!JobRules.IsDetailPageMissing(job) && JobRules.IsUnprocessedRecommendation(job),
+                "a passed detail check should return a qualifying job to recommendations");
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
     }
 
     private static void TestPagedCardDeduplication()

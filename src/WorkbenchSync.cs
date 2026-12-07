@@ -25,6 +25,7 @@ namespace Tool17
         private int _currentHttpDenialCode;
         private string _currentHttpDenialUrl;
         private CancellationTokenSource _syncCancellation;
+        private CancellationTokenSource _openedJobCheck;
         private bool _paginationClickInProgress;
 
         private async Task InitializeBrowserAsync()
@@ -56,6 +57,7 @@ namespace Tool17
 
         private void Browser_NavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
         {
+            if (_openedJobCheck != null && !IsExpectedNavigation(e.Uri, _expectedNavigationUrl)) _openedJobCheck.Cancel();
             Uri uri;
             if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out uri) || !IsBossHost(uri.Host))
             {
@@ -139,6 +141,7 @@ namespace Tool17
                 return;
             }
 
+            if (_openedJobCheck != null) _openedJobCheck.Cancel();
             _syncCancellation = new CancellationTokenSource();
             CancellationToken token = _syncCancellation.Token;
             UpdateButtonState(true);
@@ -264,15 +267,16 @@ namespace Tool17
                         pauseOnBrowser = true;
                         throw new SyncPauseException(detail.Message);
                     }
-                    if (detail.State == "not_found" && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl))
-                    {
-                        missingDetailCount++;
-                        continue;
-                    }
                     if (!hasCurrentListing)
                     {
                         historySeenTimes[JobRules.GetStableKey(candidate)] = candidate.LastSeenUtc;
                         historyDetailUpdates.Add(candidate);
+                    }
+                    if (IsMissingJobPage(candidate, detail))
+                    {
+                        JobRules.RecordMissingDetailPage(candidate, DateTime.UtcNow);
+                        missingDetailCount++;
+                        continue;
                     }
                     if (detail.State == "offline" && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl))
                     {
@@ -331,7 +335,7 @@ namespace Tool17
                 _store.Data.LastSyncUtc = DateTime.UtcNow;
                 _store.Data.SyncPaused = false;
                 string done = "更新完成：搜索 " + searchPages + " 个列表页，读取 " + listed + " 张职位卡，详情 " + detailRead + " 条、确认下线 " + offlineCount + " 条；新增 " + addedCount + " 条。";
-                if (missingDetailCount > 0) done += "已跳过 " + missingDetailCount + " 条详情页不存在的职位。";
+                if (missingDetailCount > 0) done += "已记录 " + missingDetailCount + " 条详情页不存在的职位。";
                 _store.Data.LastStatus = done;
                 _store.Data.LastStatusAtUtc = DateTime.UtcNow;
                 try { _store.Save(); }
@@ -390,19 +394,74 @@ namespace Tool17
             }
         }
 
+        private async Task CheckOpenedJobAsync(JobRecord job)
+        {
+            if (_openedJobCheck != null) _openedJobCheck.Cancel();
+            using (CancellationTokenSource check = new CancellationTokenSource())
+            {
+                _openedJobCheck = check;
+                try
+                {
+                    CollectorResult detail = await NavigateAndReadUrlAsync(job.Url, check.Token, job);
+                    check.Token.ThrowIfCancellationRequested();
+                    if (!IsMissingJobPage(job, detail)) return;
+
+                    List<JobRecord> jobs = _store.Data.Jobs;
+                    int index = jobs.FindIndex(current => String.Equals(JobRules.GetStableKey(current), JobRules.GetStableKey(job), StringComparison.OrdinalIgnoreCase) &&
+                        String.Equals(current.Url, job.Url, StringComparison.Ordinal));
+                    if (index < 0) return;
+                    JobRecord previous = jobs[index];
+                    string missingMessage = "BOSS 职位详情页不存在：" + previous.Title;
+                    if ("offline".Equals(previous.Availability, StringComparison.OrdinalIgnoreCase))
+                    {
+                        SetStatus(missingMessage, false);
+                        return;
+                    }
+                    JobRecord updated = CloneRecord(previous);
+                    JobRules.RecordMissingDetailPage(updated, DateTime.UtcNow);
+                    JobRules.Evaluate(updated, _store.Data.Settings);
+                    jobs[index] = updated;
+                    try { _store.Save(); }
+                    catch (Exception ex)
+                    {
+                        jobs[index] = previous;
+                        SetStatus("BOSS 职位详情页不存在，核验结果保存失败：" + ex.Message, false);
+                        return;
+                    }
+                    RefreshAllViews();
+                    SetStatus(missingMessage, false);
+                }
+                catch (OperationCanceledException) { }
+                catch (SyncPauseException)
+                {
+                    if (!check.IsCancellationRequested && !IsDisposed)
+                        SetStatus("BOSS 暂时限制访问原职位页面，请在内置网页查看提示。", false);
+                }
+                catch (Exception ex)
+                {
+                    if (!check.IsCancellationRequested && !IsDisposed)
+                        SetStatus("未能核验原职位链接：" + ex.Message, false);
+                }
+                finally
+                {
+                    if (_openedJobCheck == check) _openedJobCheck = null;
+                }
+            }
+        }
+
         private async Task<CollectorResult> NavigateAndReadUrlAsync(string url, CancellationToken token, JobRecord job = null)
         {
             _expectedNavigationUrl = url;
             _currentHttpDenialCode = 0;
             _currentHttpDenialUrl = String.Empty;
-            CoreWebView2NavigationCompletedEventArgs navigation = await NavigateForSyncAsync(url, token);
+            CoreWebView2NavigationCompletedEventArgs navigation = await NavigateTrackedAsync(url, token);
             ThrowIfExplicitHttpDenial();
             int statusCode = navigation.HttpStatusCode;
             string pageUrl = _browser.CoreWebView2.Source;
             if (statusCode == 403 || statusCode == 429)
                 throw CreateHttpDenialException(statusCode, pageUrl);
             if ((statusCode == 404 || statusCode == 410) && IsExpectedJobPage(job, pageUrl))
-                return new CollectorResult { State = "not_found", PageType = "detail", PageUrl = pageUrl };
+                return new CollectorResult { State = JobRules.DetailPageNotFound, PageType = "detail", PageUrl = pageUrl };
             if (!navigation.IsSuccess || statusCode >= 400)
             {
                 string pageName = job == null ? "搜索页" : "职位详情页";
@@ -508,7 +567,7 @@ namespace Tool17
             return null;
         }
 
-        private async Task<CoreWebView2NavigationCompletedEventArgs> NavigateForSyncAsync(string url, CancellationToken token)
+        private async Task<CoreWebView2NavigationCompletedEventArgs> NavigateTrackedAsync(string url, CancellationToken token)
         {
             CoreWebView2 core = _browser.CoreWebView2;
             ulong? navigationId = null;
@@ -697,6 +756,11 @@ namespace Tool17
             if (!String.IsNullOrWhiteSpace(expectedId))
                 return String.Equals(expectedId, pageId, StringComparison.OrdinalIgnoreCase);
             return IsExpectedNavigation(pageUrl, candidate.Url);
+        }
+
+        private static bool IsMissingJobPage(JobRecord candidate, CollectorResult detail)
+        {
+            return detail.State == JobRules.DetailPageNotFound && detail.PageType == "detail" && IsExpectedJobPage(candidate, detail.PageUrl);
         }
 
         private static string ExtractJobId(string url)
