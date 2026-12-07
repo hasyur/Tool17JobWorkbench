@@ -34,6 +34,7 @@ namespace Tool17
         private Button _openJobButton;
         private Button _blockCompanyButton;
         private TextBox _termsBox;
+        private TextBox _descriptionKeywordsBox;
         private TextBox _excludedTitleTermsBox;
         private TextBox _blockedCompaniesBox;
         private TextBox _cityBox;
@@ -323,6 +324,18 @@ namespace Tool17
             AddRecruiterActivityRow(grid);
 
             AddSettingHeader(grid, "职位排除");
+            AddSettingRow(grid, "JD 关键词（每行一个）", out _descriptionKeywordsBox);
+            _descriptionKeywordsBox.AccessibleName = "JD 关键词";
+            _descriptionKeywordsBox.Multiline = true;
+            _descriptionKeywordsBox.Height = 90;
+            _descriptionKeywordsBox.ScrollBars = ScrollBars.Vertical;
+            _descriptionKeywordsBox.AcceptsReturn = true;
+            AddControlRow(grid, new Label
+            {
+                Text = "已读取的 JD 正文至少要命中一个词。留空关闭此条件，保存后立即重筛。",
+                ForeColor = Color.FromArgb(95, 107, 125),
+                AutoSize = true
+            });
             AddSettingRow(grid, "标题排除词（每行一个）", out _excludedTitleTermsBox);
             _excludedTitleTermsBox.Multiline = true;
             _excludedTitleTermsBox.Height = 66;
@@ -547,7 +560,8 @@ namespace Tool17
             _salaryMaxBox.Value = Math.Min(_salaryMaxBox.Maximum, Math.Max(_salaryMaxBox.Minimum, settings.SalaryMaxK));
             foreach (CheckBox box in _experienceBoxes)
                 box.Checked = settings.ExperienceFilters != null && settings.ExperienceFilters.Contains(box.Text);
-            _excludedTitleTermsBox.Text = String.Join(Environment.NewLine, JobRules.CleanExcludedTitleTerms(settings.ExcludedTitleTerms));
+            _descriptionKeywordsBox.Text = String.Join(Environment.NewLine, JobRules.CleanKeywordTerms(settings.DescriptionKeywords));
+            _excludedTitleTermsBox.Text = String.Join(Environment.NewLine, JobRules.CleanKeywordTerms(settings.ExcludedTitleTerms));
             if (_blockedCompaniesBox != null)
                 _blockedCompaniesBox.Text = String.Join(Environment.NewLine, JobRules.CleanBlockedCompanies(settings.BlockedCompanies));
             _autoSyncBox.Checked = settings.AutoSync;
@@ -878,7 +892,8 @@ namespace Tool17
             UserSettings settings = new UserSettings
             {
                 SearchTerms = terms,
-                ExcludedTitleTerms = JobRules.CleanExcludedTitleTerms(_excludedTitleTermsBox.Lines),
+                DescriptionKeywords = JobRules.CleanKeywordTerms(_descriptionKeywordsBox.Lines),
+                ExcludedTitleTerms = JobRules.CleanKeywordTerms(_excludedTitleTermsBox.Lines),
                 BlockedCompanies = JobRules.CleanBlockedCompanies((_blockedCompaniesBox.Text ?? String.Empty)
                     .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries)),
                 City = _cityBox.Text.Trim(),
@@ -904,6 +919,7 @@ namespace Tool17
                 SetStatus("保存搜索设置失败：" + ex.Message, false);
                 return false;
             }
+            _descriptionKeywordsBox.Text = String.Join(Environment.NewLine, settings.DescriptionKeywords);
             _excludedTitleTermsBox.Text = String.Join(Environment.NewLine, settings.ExcludedTitleTerms);
             RefreshAllViews();
             UpdateNextUpdateLabel();

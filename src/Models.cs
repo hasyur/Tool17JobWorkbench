@@ -49,6 +49,7 @@ namespace Tool17
         [DataMember(Order = 8)] public List<string> ExperienceFilters { get; set; }
         [DataMember(Order = 9)] public List<string> BlockedCompanies { get; set; }
         [DataMember(Order = 10)] public List<string> ExcludedTitleTerms { get; set; }
+        [DataMember(Order = 11)] public List<string> DescriptionKeywords { get; set; }
 
         public static UserSettings CreateDefault()
         {
@@ -63,7 +64,14 @@ namespace Tool17
                 SyncIntervalHours = 12,
                 ExperienceFilters = new List<string>(),
                 BlockedCompanies = new List<string>(),
-                ExcludedTitleTerms = new List<string> { "FDE", "AI训练" }
+                ExcludedTitleTerms = new List<string> { "FDE", "AI训练" },
+                DescriptionKeywords = new List<string>
+                {
+                    "Agent", "Agentic", "智能体", "RAG", "LLM", "大模型", "生成式AI", "AI应用", "AI相关系统", "AI模块",
+                    "AI自动化", "AI全栈", "AI运维", "模型集成", "模型接入", "提示词", "知识库问答", "知识库检索", "知识库开发",
+                    "构建知识库", "搭建知识库", "长期记忆", "工作流编排", "工作流搭建", "智能助手", "物联网", "IoT", "嵌入式",
+                    "全栈", "软件开发", "软件编程", "软件工程", "系统开发", "系统的开发", "前端开发", "后端开发", "Python工具", "自动化开发"
+                }
             };
         }
     }

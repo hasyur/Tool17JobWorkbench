@@ -30,7 +30,7 @@ internal static class CoreRulesTests
         Run("dispatch exclusion", TestDispatchExclusion);
         Run("BOSS title-duty conflict and safe mention", TestRoleConflict);
         Run("AI operations title with sales quota duties is excluded while tool for sales is safe", TestOperationalSalesConflict);
-        Run("generic AI tool mention goes to review", TestGenericAiReview);
+        Run("JD keyword gate excludes unrelated full descriptions and leaves unread details for review", TestDescriptionKeywordGate);
         Run("unproven technical title remains reviewable until details", TestGenericTechnicalTitle);
         Run("agent application with evidence is recommendable", TestAgentRecommendation);
         Run("experience selection matches multiple page bands and can be cleared", TestExperienceSelection);
@@ -44,6 +44,7 @@ internal static class CoreRulesTests
         Run("company blocklist matches full names and can be removed without losing disposition", TestCompanyBlocklist);
         Run("editable exclusions match job titles and preserve disposition", TestTitleExclusions);
         Run("older workbenches apply title exclusions and keep a deliberately empty list on reopen", TestTitleExclusionPersistence);
+        Run("older workbenches apply JD keywords and keep a deliberately empty list on reopen", TestDescriptionKeywordPersistence);
         Run("historic detail salary supersedes stale listing salary", TestHistoricDetailSalary);
         Run("listing/detail salary conflict is kept when both were read together", TestCurrentListingDetailSalaryConflict);
         Run("reappearing card that conflicts with a prior history detail is rechecked", TestReappearingCardAfterHistoricSalaryChange);
@@ -170,11 +171,41 @@ internal static class CoreRulesTests
         Assert(good.Decision == "recommend", "a software role building tools for sales staff is not itself a sales job");
     }
 
-    private static void TestGenericAiReview()
+    private static void TestDescriptionKeywordGate()
     {
-        JobRecord job = GoodJob("AI工程师", "日常使用AI工具提升团队工作效率。", "8-12K");
-        JobRules.Evaluate(job, UserSettings.CreateDefault());
-        Assert(job.Decision == "review", "generic AI mention lacks application-development duties");
+        UserSettings settings = UserSettings.CreateDefault();
+        settings.DescriptionKeywords = JobRules.CleanKeywordTerms(new[] { "RAG", " ＲＡＧ ", " AI 应用 " });
+        Assert(settings.DescriptionKeywords.SequenceEqual(new[] { "RAG", "AI 应用" }), "equivalent keywords should be deduplicated");
+
+        JobRecord job = GoodJob("AI应用开发工程师", "负责搭建报表，日常使用AI工具提升团队工作效率。", "8-12K");
+        job.SearchTerms.Add("RAG");
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "exclude" && ContainsEvidence(job, "JD 正文未命中"), "job title and source query should not count as a JD match");
+
+        job.DetailStatus = "preview";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review", "an unverified card should stay eligible for detail collection");
+
+        job.DetailStatus = "read";
+        job.Title = "珠心算老师";
+        job.Description = "";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review" && !ContainsEvidence(job, "JD 正文未命中"), "an empty detail should not be treated as a completed keyword check");
+
+        job.Title = "AI应用开发工程师";
+        job.Description = "使用 FRAGMENT 模板，维护报表。";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "exclude" && ContainsEvidence(job, "JD 正文未命中"), "an English keyword must not match inside a longer word");
+
+        job.Description = "负责用 ｒａｇ 构建问答，并开发ＡＩ 应用。";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend" && ContainsEvidence(job, "JD 关键词命中：RAG"), "one normalized hit in a real JD should pass the gate");
+
+        job.Title = "AI工程师";
+        job.Description = "日常使用AI工具提升团队工作效率。";
+        settings.DescriptionKeywords.Clear();
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review", "when keywords are disabled, generic AI usage still needs review");
     }
 
     private static void TestGenericTechnicalTitle()
@@ -901,7 +932,7 @@ internal static class CoreRulesTests
         JobRules.Evaluate(other, settings);
         Assert(other.Decision == "recommend", "matches inside other ASCII words or in the description should not be excluded");
 
-        settings.ExcludedTitleTerms = JobRules.CleanExcludedTitleTerms(new[] { " ", " RAG开发 ", "ＲＡＧ 开发" });
+        settings.ExcludedTitleTerms = JobRules.CleanKeywordTerms(new[] { " ", " RAG开发 ", "ＲＡＧ 开发" });
         Assert(settings.ExcludedTitleTerms.SequenceEqual(new[] { "RAG开发" }), "equivalent terms should be deduplicated");
         JobRules.Evaluate(fde, settings);
         Assert(fde.Decision == "recommend" && fde.Disposition == "reviewed", "removing a term should restore ordinary screening and preserve disposition");
@@ -941,6 +972,37 @@ internal static class CoreRulesTests
         {
             File.Delete(file);
             File.Delete(file + ".tmp");
+        }
+    }
+
+    private static void TestDescriptionKeywordPersistence()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "Tool17-DescriptionKeywords-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            WorkbenchStore legacy = new WorkbenchStore(path);
+            legacy.Data.Settings.DescriptionKeywords = null;
+            JobRecord job = GoodJob("AI应用专员", "日常使用办公软件和AI工具提高效率。", "8-12K");
+            job.Decision = "review";
+            job.LastSeenUtc = job.FirstObservedUtc;
+            legacy.Data.Jobs.Add(job);
+            legacy.Save();
+
+            WorkbenchStore migrated = WorkbenchStore.Open(path);
+            Assert(migrated.Data.Settings.DescriptionKeywords.Contains("RAG"), "legacy stores should receive the default keywords");
+            Assert(migrated.Data.Jobs.Single().Decision == "exclude", "migration must re-evaluate existing complete descriptions");
+
+            migrated.Data.Settings.DescriptionKeywords.Clear();
+            JobRules.Evaluate(migrated.Data.Jobs.Single(), migrated.Data.Settings);
+            migrated.Save();
+            WorkbenchStore reopened = WorkbenchStore.Open(path);
+            Assert(reopened.Data.Settings.DescriptionKeywords.Count == 0 && reopened.Data.Jobs.Single().Decision == "review",
+                "a deliberately empty list should disable JD exclusion across reopen");
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".tmp");
         }
     }
 

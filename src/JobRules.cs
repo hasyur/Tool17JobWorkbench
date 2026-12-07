@@ -55,7 +55,7 @@ namespace Tool17
             }
 
             string title = job.Title ?? String.Empty;
-            string excludedTitleTerm = FindExcludedTitleTerm(title, settings == null ? null : settings.ExcludedTitleTerms);
+            string excludedTitleTerm = FindMatchingKeyword(title, settings == null ? null : settings.ExcludedTitleTerms);
             if (excludedTitleTerm != null)
             {
                 Exclude(job, "职位标题命中排除词", "“" + excludedTitleTerm + "”");
@@ -86,11 +86,24 @@ namespace Tool17
                 return;
             }
 
+            bool hasFullDescription = "read".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase) && !String.IsNullOrWhiteSpace(detail);
+            List<string> descriptionKeywords = settings == null ? null : settings.DescriptionKeywords;
+            if (hasFullDescription && descriptionKeywords != null && descriptionKeywords.Count > 0)
+            {
+                string matchedKeyword = FindMatchingKeyword(detail, descriptionKeywords);
+                if (matchedKeyword == null)
+                {
+                    Exclude(job, "JD 正文未命中任何关键词", String.Empty);
+                    return;
+                }
+                job.Evidence.Add("JD 关键词命中：" + matchedKeyword);
+            }
+
             bool relevant = HasAiEvidence(title, detail, settings == null ? null : settings.SearchTerms);
             bool needsReview = IsDetailPageMissing(job);
             if (!relevant)
             {
-                if ("read".Equals(job.DetailStatus, StringComparison.OrdinalIgnoreCase))
+                if (hasFullDescription)
                 {
                     Exclude(job, "完整职位详情未发现 Agent/AI 应用开发职责证据", "职位详情正文未找到 Agent、智能体、大模型或 AI 应用开发相关内容");
                     return;
@@ -599,30 +612,30 @@ namespace Tool17
             return Regex.Replace((company ?? String.Empty).ToUpperInvariant(), "[\\p{Z}\\s]", String.Empty);
         }
 
-        public static List<string> CleanExcludedTitleTerms(IEnumerable<string> terms)
+        public static List<string> CleanKeywordTerms(IEnumerable<string> terms)
         {
             return (terms ?? Enumerable.Empty<string>())
                 .Where(term => !String.IsNullOrWhiteSpace(term))
                 .Select(term => term.Trim())
-                .GroupBy(NormalizeTitleForExclusion, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(NormalizeKeywordText, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToList();
         }
 
-        private static string FindExcludedTitleTerm(string title, List<string> terms)
+        private static string FindMatchingKeyword(string text, List<string> terms)
         {
-            if (terms == null || terms.Count == 0 || String.IsNullOrWhiteSpace(title)) return null;
-            string normalizedTitle = NormalizeTitleForExclusion(title);
+            if (terms == null || terms.Count == 0 || String.IsNullOrWhiteSpace(text)) return null;
+            string normalizedText = NormalizeKeywordText(text);
             foreach (string term in terms)
             {
                 if (String.IsNullOrWhiteSpace(term)) continue;
-                string normalizedTerm = NormalizeTitleForExclusion(term);
+                string normalizedTerm = NormalizeKeywordText(term);
                 if (Regex.IsMatch(normalizedTerm, @"^[A-Za-z0-9]+$"))
                 {
                     string pattern = @"(?<![A-Za-z0-9])" + normalizedTerm + @"(?![A-Za-z0-9])";
-                    if (Regex.IsMatch(normalizedTitle, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return term;
+                    if (Regex.IsMatch(normalizedText, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return term;
                 }
-                else if (normalizedTitle.IndexOf(normalizedTerm, StringComparison.OrdinalIgnoreCase) >= 0)
+                else if (normalizedText.IndexOf(normalizedTerm, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     return term;
                 }
@@ -630,7 +643,7 @@ namespace Tool17
             return null;
         }
 
-        private static string NormalizeTitleForExclusion(string value)
+        private static string NormalizeKeywordText(string value)
         {
             string normalized = Regex.Replace(value.Normalize(NormalizationForm.FormKC).Trim(), @"\s+", " ");
             return Regex.Replace(normalized, @"(?<=[\u4e00-\u9fff]) | (?=[\u4e00-\u9fff])", String.Empty);

@@ -27,19 +27,21 @@ namespace Tool17
         {
             WorkbenchStore store = new WorkbenchStore(filePath);
             if (!File.Exists(filePath)) return store;
-            bool addTitleExclusionDefaults;
+            bool addKeywordDefaults;
             try
             {
                 DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(WorkbenchData));
                 using (FileStream stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
                     store.Data = serializer.ReadObject(stream) as WorkbenchData;
                 if (store.Data == null) throw new InvalidDataException("本地数据文件内容为空");
-                addTitleExclusionDefaults = store.Data.Settings == null || store.Data.Settings.ExcludedTitleTerms == null;
+                addKeywordDefaults = store.Data.Settings == null || store.Data.Settings.ExcludedTitleTerms == null ||
+                    store.Data.Settings.DescriptionKeywords == null;
                 if (store.Data.Settings == null) store.Data.Settings = UserSettings.CreateDefault();
                 if (store.Data.Jobs == null) store.Data.Jobs = new System.Collections.Generic.List<JobRecord>();
                 if (store.Data.Settings.SearchTerms == null) store.Data.Settings.SearchTerms = UserSettings.CreateDefault().SearchTerms;
                 if (store.Data.Settings.BlockedCompanies == null) store.Data.Settings.BlockedCompanies = new System.Collections.Generic.List<string>();
                 if (store.Data.Settings.ExcludedTitleTerms == null) store.Data.Settings.ExcludedTitleTerms = UserSettings.CreateDefault().ExcludedTitleTerms;
+                if (store.Data.Settings.DescriptionKeywords == null) store.Data.Settings.DescriptionKeywords = UserSettings.CreateDefault().DescriptionKeywords;
             }
             catch (Exception ex)
             {
@@ -59,7 +61,7 @@ namespace Tool17
             }
 
             bool updateSalaryRules = store.Data.Version < WorkbenchData.CurrentVersion;
-            bool recheckAllJobs = updateSalaryRules || addTitleExclusionDefaults;
+            bool recheckAllJobs = updateSalaryRules || addKeywordDefaults;
             bool reparsed = recheckAllJobs;
             foreach (JobRecord job in store.Data.Jobs)
             {
