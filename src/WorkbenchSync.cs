@@ -19,6 +19,7 @@ namespace Tool17
     {
         private const int PageReadBudgetSeconds = 20;
         private const int PageReadPollDelayMilliseconds = 500;
+        private const int SearchScrollQuietSeconds = 3;
         private bool _browserReady;
         private string _collectorScript;
         private string _expectedNavigationUrl;
@@ -154,12 +155,15 @@ namespace Tool17
             List<JobRecord> rawBatch = new List<JobRecord>();
             int searchPages = 0;
             int listed = 0;
+            int scrollLoaded = 0;
             int detailRead = 0;
             int offlineCount = 0;
             int missingDetailCount = 0;
             bool pauseOnBrowser = false;
+            TabPage returnTab = _mainTabs.SelectedTab;
             try
             {
+                _mainTabs.SelectedTab = _browserPage;
                 for (int i = 0; i < settings.SearchTerms.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -208,22 +212,22 @@ namespace Tool17
                             throw new SyncPauseException("搜索“" + term + "”没有返回可确认的职位卡片；本轮不写入结果。");
                         }
                         if (!String.IsNullOrWhiteSpace(result.PageUrl)) visitedPageUrls.Add(PageVisitKey(result.PageUrl));
-                        string pageSignature = PageSignature(result.Jobs, term, syncStartedUtc);
+                        Dictionary<string, JobRecord> pageJobs = new Dictionary<string, JobRecord>(StringComparer.OrdinalIgnoreCase);
+                        CollectSearchCards(result, pageJobs, term, syncStartedUtc);
+                        int initialCardCount = pageJobs.Count;
+                        SetStatus("正在下滚搜索“" + term + "”（第 " + pagesForTerm + " 页）", false);
+                        result = await ReadScrolledSearchPageAsync(result, pageJobs, term, syncStartedUtc, token);
+                        string pageSignature = String.Join("|", pageJobs.Keys.OrderBy(key => key, StringComparer.OrdinalIgnoreCase));
                         if (pageSignature.Length > 0 && !seenPageSignatures.Add(pageSignature)) break;
                         searchPages++;
-                        listed += result.Jobs.Count;
-                        foreach (CapturedJob capture in result.Jobs)
-                        {
-                            JobRecord record = CreateRecord(capture, term, syncStartedUtc);
-                            if (record == null) continue;
-                            JobRules.ObserveRecruiterActivity(record, capture.RecruiterActivityText, result.ObservedUtc);
-                            rawBatch.Add(record);
-                        }
+                        listed += pageJobs.Count;
+                        scrollLoaded += pageJobs.Count - initialCardCount;
+                        rawBatch.AddRange(pageJobs.Values);
 
                         if (String.IsNullOrWhiteSpace(result.NextPageUrl))
                         {
                             if (!result.CanClickNextPage) break;
-                            pendingResult = await ClickNextPageAndReadAsync(pageSignature, result.PageUrl, term, syncStartedUtc, token);
+                            pendingResult = await ClickNextPageAndReadAsync(pageJobs, result.PageUrl, term, syncStartedUtc, token);
                             pageUrl = String.IsNullOrWhiteSpace(pendingResult.PageUrl) ? pageUrl : pendingResult.PageUrl;
                             pagesForTerm++;
                             continue;
@@ -238,6 +242,7 @@ namespace Tool17
                         pageUrl = nextPageUrl;
                     }
                 }
+                if (returnTab != null && _mainTabs.SelectedTab == _browserPage) _mainTabs.SelectedTab = returnTab;
 
                 token.ThrowIfCancellationRequested();
                 List<JobRecord> staged = new List<JobRecord>();
@@ -335,6 +340,7 @@ namespace Tool17
                 _store.Data.LastSyncUtc = DateTime.UtcNow;
                 _store.Data.SyncPaused = false;
                 string done = "更新完成：搜索 " + searchPages + " 个列表页，读取 " + listed + " 张职位卡，详情 " + detailRead + " 条、确认下线 " + offlineCount + " 条；新增 " + addedCount + " 条。";
+                if (scrollLoaded > 0) done += "其中 " + scrollLoaded + " 张职位卡为下滚后加载。";
                 if (missingDetailCount > 0) done += "已记录 " + missingDetailCount + " 条详情页不存在的职位。";
                 _store.Data.LastStatus = done;
                 _store.Data.LastStatusAtUtc = DateTime.UtcNow;
@@ -367,6 +373,8 @@ namespace Tool17
             }
             finally
             {
+                if (!pauseOnBrowser && !_store.Data.SyncPaused && returnTab != null && _mainTabs.SelectedTab == _browserPage)
+                    _mainTabs.SelectedTab = returnTab;
                 UpdateButtonState(false);
                 if (_syncCancellation != null) _syncCancellation.Dispose();
                 _syncCancellation = null;
@@ -477,7 +485,57 @@ namespace Tool17
             };
         }
 
-        private async Task<CollectorResult> ClickNextPageAndReadAsync(string previousSignature, string currentUrl, string term, DateTime observedUtc, CancellationToken token)
+        private async Task<CollectorResult> ReadScrolledSearchPageAsync(CollectorResult page, Dictionary<string, JobRecord> pageJobs,
+            string term, DateTime observedUtc, CancellationToken token)
+        {
+            string pageKey = PageVisitKey(page.PageUrl);
+            Stopwatch quiet = Stopwatch.StartNew();
+            Stopwatch waitingAtBottom = Stopwatch.StartNew();
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                ThrowIfExplicitHttpDenial();
+                string scrolled = await _browser.CoreWebView2.ExecuteScriptAsync("window.Tool17Collector && window.Tool17Collector.scrollList()");
+                token.ThrowIfCancellationRequested();
+                ThrowIfExplicitHttpDenial();
+                if (scrolled == "\"hidden\"") throw new IOException("BOSS 网页隐藏时无法触发后续岗位加载，请保持工作台和 BOSS 网页可见后再更新。");
+                if (scrolled == "true")
+                {
+                    quiet.Restart();
+                    waitingAtBottom.Restart();
+                }
+                else if (page.ListLoading)
+                {
+                    if (waitingAtBottom.Elapsed.TotalSeconds >= PageReadBudgetSeconds)
+                        throw new SyncPauseException("搜索“" + term + "”下滚后仍在加载职位，已超过等待时间。");
+                    quiet.Restart();
+                }
+                else if (quiet.Elapsed.TotalSeconds >= SearchScrollQuietSeconds)
+                {
+                    return page;
+                }
+
+                page = await WaitForPageAsync(PageReadPollDelayMilliseconds, candidate =>
+                {
+                    if (candidate.State == "blocked") throw new SyncPauseException(candidate.Message);
+                    if (!String.Equals(PageVisitKey(candidate.PageUrl), pageKey, StringComparison.OrdinalIgnoreCase))
+                        throw new SyncPauseException("搜索“" + term + "”下滚时网页地址变化。");
+                    return candidate.State == "ok" && candidate.PageType == "list" && candidate.Jobs != null && candidate.Jobs.Count > 0;
+                }, token);
+                if (page == null)
+                    throw new SyncPauseException("搜索“" + term + "”下滚后未能重新确认职位列表。");
+                int count = pageJobs.Count;
+                CollectSearchCards(page, pageJobs, term, observedUtc);
+                if (pageJobs.Count > count)
+                {
+                    quiet.Restart();
+                    waitingAtBottom.Restart();
+                }
+            }
+        }
+
+        private async Task<CollectorResult> ClickNextPageAndReadAsync(IReadOnlyDictionary<string, JobRecord> previousJobs, string currentUrl,
+            string term, DateTime observedUtc, CancellationToken token)
         {
             _paginationClickInProgress = true;
             try
@@ -506,7 +564,8 @@ namespace Tool17
                     if (result.State == "empty" || result.State == "offline" || result.State == "not_found") return true;
                     if (result.State != "ok" || result.PageType != "list" || result.Jobs == null || result.Jobs.Count == 0) return false;
                     // The previous cards can still be visible after the address changes.
-                    return !String.Equals(PageSignature(result.Jobs, term, observedUtc), previousSignature, StringComparison.OrdinalIgnoreCase);
+                    return result.Jobs.Select(capture => CreateRecord(capture, term, observedUtc))
+                        .Any(record => record != null && !previousJobs.ContainsKey(JobRules.GetStableKey(record)));
                 }, token, retryReadErrors: true);
                 if (page == null)
                     throw new SyncPauseException("点击下一页后已等待 " + PageReadBudgetSeconds + " 秒，仍未能确认职位列表发生变化。");
@@ -734,15 +793,19 @@ namespace Tool17
                    "?" + NormalizeQuery(uri.Query);
         }
 
-        private string PageSignature(List<CapturedJob> captures, string term, DateTime observedUtc)
+        private void CollectSearchCards(CollectorResult page, Dictionary<string, JobRecord> pageJobs, string term, DateTime observedUtc)
         {
-            List<string> keys = new List<string>();
-            foreach (CapturedJob capture in captures ?? new List<CapturedJob>())
+            foreach (CapturedJob capture in page.Jobs)
             {
                 JobRecord record = CreateRecord(capture, term, observedUtc);
-                if (record != null) keys.Add(JobRules.GetStableKey(record));
+                if (record == null) continue;
+                JobRules.ObserveRecruiterActivity(record, capture.RecruiterActivityText, page.ObservedUtc);
+                string key = JobRules.GetStableKey(record);
+                JobRecord previous;
+                if (pageJobs.TryGetValue(key, out previous) && previous.RecruiterActivityObservedUtc.HasValue && !record.RecruiterActivityObservedUtc.HasValue)
+                    JobRules.ObserveRecruiterActivity(record, previous.RecruiterActivityText, previous.RecruiterActivityObservedUtc.Value);
+                pageJobs[key] = record;
             }
-            return String.Join("|", keys.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray());
         }
 
         private static bool IsExpectedJobPage(JobRecord candidate, string pageUrl)

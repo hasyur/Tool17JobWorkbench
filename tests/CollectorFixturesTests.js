@@ -53,6 +53,7 @@ function makeContext(state) {
     const body = node(state.bodyText || "", { queries: state.bodyQueries || {} });
     const document = {
         body,
+        scrollingElement: state.scrollingElement,
         title: state.title || "",
         readyState: "complete",
         querySelectorAll(selector) {
@@ -70,7 +71,7 @@ function makeContext(state) {
     const window = {
         location,
         Tool17Collector: {},
-        getComputedStyle() { return { display: "block", visibility: "visible" }; }
+        getComputedStyle(element) { return { display: "block", visibility: "visible", overflowY: element.overflowY || "visible" }; }
     };
     const context = { window, document, location, URL, console };
     vm.runInNewContext(collectorSource, context, { filename: "BossCollector.js" });
@@ -145,6 +146,51 @@ run("detail activity is taken from the target recruiter block", function () {
     assert(readActivity() === "", "other cards, job time and job description provide no recruiter activity evidence");
     app.state.documentQueries[labels].push(node("在线"));
     assert(readActivity() === "在线", "the visible status node takes priority when available");
+});
+
+run("scrolling advances the job list viewport and exposes cards loaded at the bottom", function () {
+    const loadingSelector = ".job-list-loading, .loading-more, .infinite-scroll-loading, " +
+        ".job-list-box .loading, .job-list-wrapper .loading, .job-list-container .loading, " +
+        ".job-list-box[aria-busy='true'], .job-list-wrapper[aria-busy='true'], .job-list-container[aria-busy='true']";
+    const initial = makeCard("initial", "厦门示例科技", "李女士");
+    const later = makeCard("scrolled", "厦门续页科技", "陈先生");
+    const state = {
+        href: "https://www.zhipin.com/web/geek/jobs?query=AI",
+        cards: [initial],
+        documentQueries: {},
+        scrollingElement: { scrollTop: 0, clientHeight: 140, scrollHeight: 300, scrollTo({ top }) { this.scrollTop = top; } }
+    };
+    const list = {
+        parentElement: state.scrollingElement,
+        overflowY: "auto",
+        scrollTop: 0,
+        clientHeight: 100,
+        scrollHeight: 220,
+        scrollTo({ top }) {
+            this.scrollTop = top;
+            if (top === this.scrollHeight - this.clientHeight) state.documentQueries[loadingSelector] = [node("加载中")];
+        }
+    };
+    initial.parentElement = list;
+    later.parentElement = list;
+    const { window, document } = makeContext(state);
+    assert(window.Tool17Collector.scrollList() && list.scrollTop === 80, "the nested list should move by less than one viewport");
+    assert(state.scrollingElement.scrollTop === 0, "the outer document should not scroll when the list has its own scrollbar");
+    assert(window.Tool17Collector.scrollList() && list.scrollTop === 120, "the next move should reach the list bottom");
+    assert(window.Tool17Collector.readPage().listLoading, "a visible loading indicator tells the reader to keep waiting");
+    state.documentQueries[loadingSelector] = [];
+    state.cards.push(later);
+    const result = window.Tool17Collector.readPage();
+    assert(!result.listLoading && result.jobs.map(job => job.jobId).join(",") === "initial,scrolled", "new cards should become readable without navigation");
+    assert(!window.Tool17Collector.scrollList(), "the list cannot move farther once its bottom is reached");
+
+    list.overflowY = "visible";
+    assert(window.Tool17Collector.scrollList() && state.scrollingElement.scrollTop === 112, "page scrolling should be used if no list ancestor scrolls");
+    document.visibilityState = "hidden";
+    assert(window.Tool17Collector.scrollList() === "hidden" && state.scrollingElement.scrollTop === 112, "a hidden document cannot reliably trigger scroll loading");
+    document.visibilityState = "visible";
+    state.documentQueries[".geetest_panel"] = [node("安全验证")];
+    assert(!window.Tool17Collector.scrollList() && window.Tool17Collector.readPage().state === "blocked", "a challenge should stop scrolling");
 });
 
 run("external pagination anchor is ignored", function () {

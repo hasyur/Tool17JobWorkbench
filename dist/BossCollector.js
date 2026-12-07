@@ -66,6 +66,36 @@
         }
         return found;
     }
+    function scrollList() {
+        if (location.pathname.toLowerCase() !== "/web/geek/jobs" || hasChallenge()) return false;
+        if (document.visibilityState === "hidden") return "hidden";
+        var cards = listCards();
+        if (!cards.length) return false;
+        var root = document.scrollingElement || document.documentElement;
+        var target = cards[0].parentElement;
+        while (target && target !== root) {
+            var overflow = window.getComputedStyle(target).overflowY;
+            if (/^(auto|scroll|overlay)$/.test(overflow) && target.clientHeight > 0 && target.scrollHeight > target.clientHeight + 1) break;
+            target = target.parentElement;
+        }
+        target = target || root;
+        if (!target || !target.clientHeight) return false;
+        var top = target.scrollTop;
+        var next = Math.min(top + Math.max(1, Math.floor(target.clientHeight * 0.8)), target.scrollHeight - target.clientHeight);
+        if (next <= top) return false;
+        target.scrollTo({ top: next, behavior: "instant" });
+        return target.scrollTop > top;
+    }
+    function isListLoading() {
+        var selector = ".job-list-loading, .loading-more, .infinite-scroll-loading, " +
+            ".job-list-box .loading, .job-list-wrapper .loading, .job-list-container .loading, " +
+            ".job-list-box[aria-busy='true'], .job-list-wrapper[aria-busy='true'], .job-list-container[aria-busy='true']";
+        var nodes = document.querySelectorAll(selector);
+        for (var i = 0; i < nodes.length; i++) {
+            if (isVisible(nodes[i]) && !/没有更多|暂无更多|已全部加载|已加载全部|点击加载|上滑加载|下拉加载/.test(clean(nodes[i]))) return true;
+        }
+        return false;
+    }
     function readRecruiterActivity(root, isDetail) {
         var recruiters = ".job-boss-info, .boss-info";
         var activityLabels = isDetail ? ".job-boss-info .boss-active-time, .boss-info .boss-active-time, " +
@@ -298,7 +328,7 @@
                 var job = readCard(cards[i]);
                 if (job.url || job.title) jobs.push(job);
             }
-            return { state: jobs.length ? "ok" : "unsupported", pageType: "list", pageUrl: pageUrl, nextPageUrl: nextPageUrl(), canClickNextPage: !!findClickableNextButton(), availability: "active", message: jobs.length ? "读取到 " + jobs.length + " 条职位卡片" : "检测到职位列表容器，但没有可识别的职位字段", jobs: jobs };
+            return { state: jobs.length ? "ok" : "unsupported", pageType: "list", pageUrl: pageUrl, nextPageUrl: nextPageUrl(), canClickNextPage: !!findClickableNextButton(), listLoading: isListLoading(), availability: "active", message: jobs.length ? "读取到 " + jobs.length + " 条职位卡片" : "检测到职位列表容器，但没有可识别的职位字段", jobs: jobs };
         }
         if (document.querySelector(".login-content,.login-form,.login-box") || /\/web\/user\/(?:login|register)/i.test(location.pathname)) {
             return { state: "blocked", pageType: "unknown", pageUrl: pageUrl, message: "当前页面需要登录；请在 BOSS 网页标签中手动登录后重新开始", jobs: [] };
@@ -310,5 +340,6 @@
     window.Tool17Collector = window.Tool17Collector || {};
     window.Tool17Collector.readPage = readPage;
     window.Tool17Collector.clickNextPage = clickNextPage;
+    window.Tool17Collector.scrollList = scrollList;
     return readPage();
 }());

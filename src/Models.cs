@@ -143,6 +143,7 @@ namespace Tool17
         [DataMember(Name = "pageUrl")] public string PageUrl { get; set; }
         [DataMember(Name = "nextPageUrl")] public string NextPageUrl { get; set; }
         [DataMember(Name = "canClickNextPage")] public bool CanClickNextPage { get; set; }
+        [DataMember(Name = "listLoading")] public bool ListLoading { get; set; }
         [DataMember(Name = "availability")] public string Availability { get; set; }
         [IgnoreDataMember] public DateTime ObservedUtc { get; set; }
     }
