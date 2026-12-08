@@ -25,6 +25,7 @@ namespace Tool17
         private static readonly Regex FixedPay = new Regex("(?:无责底薪|底薪|固定薪资|固定工资|保底薪资|保底工资)[^\\d]{0,12}(\\d+(?:\\.\\d+)?)\\s*(K|千|万|W|w|元)?(?:\\s*[/／]\\s*(?:小时|时|天|日))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex BossSalaryDigits = new Regex("[\uE031-\uE03A]");
         private static readonly Regex PrivateUseCharacters = new Regex("[\uE000-\uF8FF]");
+        private static readonly Regex CityLabel = new Regex(@"^[\p{IsCJKUnifiedIdeographs}]{2,12}$");
         private static readonly TimeZoneInfo ChinaTimeZone = GetChinaTimeZone();
 
         public static void Evaluate(JobRecord job, UserSettings settings)
@@ -173,28 +174,33 @@ namespace Tool17
                 }
             }
 
-            string location = String.Join(" ", new[] { job.City, job.LocationText }.Where(x => !String.IsNullOrWhiteSpace(x)));
-            if (String.IsNullOrWhiteSpace(location))
+            string targetCity = settings == null ? null : settings.City;
+            targetCity = NormalizeCityName(String.IsNullOrWhiteSpace(targetCity) ? "厦门" : targetCity);
+            string city = ReadCityLabel(job.ListingCityText);
+            // Older records can have the complete detail address copied into City.
+            if (city.Length == 0 && !String.Equals(job.City, job.LocationText, StringComparison.OrdinalIgnoreCase))
+                city = ReadCityLabel(job.City);
+            string location = new[] { job.LocationText, job.City, job.ListingLocationText, job.ListingCityText }
+                .FirstOrDefault(text => !String.IsNullOrWhiteSpace(text)) ?? String.Empty;
+            location = location.Trim();
+            bool outsideTargetCity = city.Length > 0 && !String.Equals(city, targetCity, StringComparison.OrdinalIgnoreCase);
+            if (outsideTargetCity || !location.StartsWith(targetCity, StringComparison.OrdinalIgnoreCase))
             {
-                needsReview = true;
-                job.Evidence.Add("工作地点未读取到");
-            }
-            else if (!location.Contains(settings == null ? "厦门" : settings.City))
-            {
-                if (ContainsAny(location, "远程", "居家办公"))
+                string remoteLocation = ContainsAny(location, "远程", "居家办公") ? location : job.ListingLocationText;
+                if (ContainsAny(remoteLocation, "远程", "居家办公"))
                 {
                     needsReview = true;
-                    job.Evidence.Add("地点注明远程，需确认与厦门求职范围是否匹配：" + location);
+                    job.Evidence.Add("地点注明远程，需确认是否适合在" + targetCity + "工作：" + remoteLocation);
                 }
-                else if (ContainsAny(location, "福州", "泉州", "漳州", "莆田", "龙岩", "三明", "南平", "宁德"))
+                else if (outsideTargetCity)
                 {
-                    Exclude(job, "工作地点不在目标城市", location);
+                    Exclude(job, "工作地点不在目标城市", "职位地点为" + city + "，目标城市为" + targetCity);
                     return;
                 }
                 else
                 {
                     needsReview = true;
-                    job.Evidence.Add("地点信息不足，无法确认是否在目标城市：" + location);
+                    job.Evidence.Add(location.Length == 0 ? "工作地点未读取到" : "地点信息不足，无法确认是否在目标城市：" + location);
                 }
             }
 
@@ -777,9 +783,17 @@ namespace Tool17
             return Regex.IsMatch(before, "(?:非|不是|不属于|无需|无须|不涉及|不做|拒绝|免除|不提供|无需承担|不收取|不收|免收|免缴|无需缴纳|不需要缴纳)[^。；;，,]{0,5}$", RegexOptions.IgnoreCase);
         }
 
-        private static bool ContainsCity(string city, string location, string target)
+        private static string ReadCityLabel(string text)
         {
-            return ((city ?? String.Empty) + " " + (location ?? String.Empty)).IndexOf(target ?? "厦门", StringComparison.OrdinalIgnoreCase) >= 0;
+            string city = NormalizeCityName(text);
+            return CityLabel.IsMatch(city) && !ContainsAny(city, "远程", "居家", "全国", "不限", "未知", "未填写", "待定", "未读取")
+                ? city : String.Empty;
+        }
+
+        private static string NormalizeCityName(string text)
+        {
+            string city = (text ?? String.Empty).Trim();
+            return city.Length > 1 && city.EndsWith("市", StringComparison.Ordinal) ? city.Substring(0, city.Length - 1) : city;
         }
 
         private static bool ContainsAny(string text, params string[] values)

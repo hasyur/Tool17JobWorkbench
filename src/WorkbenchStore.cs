@@ -60,8 +60,8 @@ namespace Tool17
                 return store;
             }
 
-            bool updateSalaryRules = store.Data.Version < WorkbenchData.CurrentVersion;
-            bool recheckAllJobs = updateSalaryRules || addKeywordDefaults;
+            bool upgradeVersion = store.Data.Version < WorkbenchData.CurrentVersion;
+            bool recheckAllJobs = upgradeVersion || addKeywordDefaults;
             bool reparsed = recheckAllJobs;
             foreach (JobRecord job in store.Data.Jobs)
             {
@@ -71,7 +71,7 @@ namespace Tool17
             }
             if (reparsed)
             {
-                if (updateSalaryRules) store.Data.Version = WorkbenchData.CurrentVersion;
+                if (upgradeVersion) store.Data.Version = WorkbenchData.CurrentVersion;
                 try { store.Save(); }
                 catch (Exception ex) { store.LoadError = "已重新筛选本地职位，保存失败：" + ex.Message; }
             }

@@ -33,6 +33,8 @@ internal static class CoreRulesTests
         Run("JD keyword gate excludes unrelated full descriptions and leaves unread details for review", TestDescriptionKeywordGate);
         Run("unproven technical title remains reviewable until details", TestGenericTechnicalTitle);
         Run("agent application with evidence is recommendable", TestAgentRecommendation);
+        Run("card city is compared with the configured city and ambiguous addresses remain reviewable", TestCityFilter);
+        Run("reopening version 2 data reapplies the city filter while preserving dispositions", TestCityFilterUpgrade);
         Run("experience selection matches multiple page bands and can be cleared", TestExperienceSelection);
         Run("missing or unfamiliar experience remains reviewable", TestUnknownExperience);
         Run("salary placeholders are treated as missing", TestSalaryPlaceholder);
@@ -222,6 +224,71 @@ internal static class CoreRulesTests
         JobRecord job = GoodJob("Agent应用开发工程师", "负责基于RAG构建企业知识库问答服务，集成大模型API并搭建智能体工作流。", "8-13K");
         JobRules.Evaluate(job, UserSettings.CreateDefault());
         Assert(job.Decision == "recommend", "strong role, city, overlapping pay, and detail evidence should recommend");
+    }
+
+    private static void TestCityFilter()
+    {
+        UserSettings settings = UserSettings.CreateDefault();
+        JobRecord job = GoodJob("Agent应用开发工程师", "负责开发智能体工作流", "8-12K");
+        foreach (string city in new[] { "广州", "江门", "东莞", "石家庄", "青岛", "大理白族自治州" })
+        {
+            job.ListingCityText = city;
+            job.ListingLocationText = city + "·开发区";
+            job.City = job.LocationText = city + "厦门大厦 点击查看地图";
+            JobRules.Evaluate(job, settings);
+            Assert(job.Decision == "exclude" && ContainsEvidence(job, "职位地点为" + city + "，目标城市为厦门"), "the city on the card should take precedence over a city name embedded in a street or building name");
+        }
+
+        settings.City = "东莞市";
+        job.ListingCityText = "东莞";
+        job.ListingLocationText = "东莞";
+        job.City = job.LocationText = "东莞鸿禧中心-A区A305 点击查看地图";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend", "the configured city and its administrative suffix should match the listing label");
+
+        settings.City = "厦门";
+        job.ListingLocationText = "东莞·远程";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review" && ContainsEvidence(job, "地点注明远程"), "an explicitly remote opening should still be reviewable");
+
+        job.ListingCityText = job.ListingLocationText = null;
+        job.City = job.LocationText = "软件园二期";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "review" && ContainsEvidence(job, "地点信息不足"), "an address without a city should not be assumed to be out of town");
+
+        job.City = "厦门";
+        job.LocationText = "厦门·软件园二期";
+        JobRules.Evaluate(job, settings);
+        Assert(job.Decision == "recommend", "a legacy record with a matching location should still qualify");
+    }
+
+    private static void TestCityFilterUpgrade()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "Tool17-city-upgrade-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            WorkbenchStore old = new WorkbenchStore(path);
+            old.Data.Version = 2;
+            JobRecord job = GoodJob("Agent应用开发工程师", "负责开发智能体工作流", "8-12K");
+            job.ListingCityText = "石家庄";
+            job.ListingLocationText = "石家庄·裕华区";
+            job.City = job.LocationText = "石家庄裕华区昌泰电科谷";
+            job.Decision = "review";
+            job.Disposition = "contacted";
+            job.LastSeenUtc = job.FirstObservedUtc;
+            old.Data.Jobs.Add(job);
+            old.Save();
+
+            WorkbenchStore upgraded = WorkbenchStore.Open(path);
+            Assert(upgraded.LoadError == null && upgraded.Data.Version == WorkbenchData.CurrentVersion, "opening older data should run and save the migration");
+            JobRecord reopened = WorkbenchStore.Open(path).Data.Jobs.Single();
+            Assert(reopened.Decision == "exclude" && reopened.Disposition == "contacted", "the new city decision should persist alongside manual handling");
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".tmp");
+        }
     }
 
     private static void TestExperienceSelection()

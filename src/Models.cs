@@ -14,7 +14,7 @@ namespace Tool17
     [DataContract]
     public sealed class WorkbenchData
     {
-        public const int CurrentVersion = 2;
+        public const int CurrentVersion = 3;
         [DataMember(Order = 1)] public int Version { get; set; }
         [DataMember(Order = 2)] public UserSettings Settings { get; set; }
         [DataMember(Order = 3)] public List<JobRecord> Jobs { get; set; }
