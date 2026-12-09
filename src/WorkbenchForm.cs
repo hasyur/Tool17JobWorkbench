@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.WinForms;
@@ -54,7 +55,7 @@ namespace Tool17
         private bool _isSyncing;
 
         public WorkbenchForm()
-            : this(WorkbenchStore.OpenDefault(), PathForBrowserData())
+            : this(WorkbenchStore.OpenDefault(), Path.Combine(WorkbenchStore.DataDirectory, "BrowserData"))
         {
         }
 

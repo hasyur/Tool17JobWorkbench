@@ -17,10 +17,14 @@ namespace Tool17
             Data = WorkbenchData.CreateDefault();
         }
 
+        internal static string DataDirectory
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data"); }
+        }
+
         public static WorkbenchStore OpenDefault()
         {
-            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tool17JobWorkbench");
-            return Open(Path.Combine(folder, "workbench.json"));
+            return Open(Path.Combine(DataDirectory, "workbench.json"));
         }
 
         public static WorkbenchStore Open(string filePath)

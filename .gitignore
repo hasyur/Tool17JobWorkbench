@@ -3,3 +3,6 @@ tests/CoreRulesTests.pdb
 *.tmp
 bin/
 obj/
+/.deps/
+/dist/data/
+/dist/WebView2Runtime/

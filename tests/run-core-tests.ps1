@@ -2,7 +2,9 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw "C# compiler not found: $compiler" }
-$temporaryExe = Join-Path $env:TEMP ('Tool17-CoreRules-' + [Guid]::NewGuid().ToString('N') + '.exe')
+$testDir = Join-Path $PSScriptRoot ('bin\Tool17-CoreRules-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $testDir -Force | Out-Null
+$temporaryExe = Join-Path $testDir 'CoreRulesTests.exe'
 $sourceFiles = @(
     (Join-Path $projectRoot 'src\Models.cs'),
     (Join-Path $projectRoot 'src\JobRules.cs'),
@@ -17,4 +19,7 @@ try {
 }
 finally {
     if (Test-Path -LiteralPath $temporaryExe -PathType Leaf) { Remove-Item -LiteralPath $temporaryExe -Force }
+    if (!(Get-ChildItem -LiteralPath $testDir -Force | Select-Object -First 1)) {
+        Remove-Item -LiteralPath $testDir
+    }
 }

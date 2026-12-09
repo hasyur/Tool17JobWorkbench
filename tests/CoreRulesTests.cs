@@ -35,6 +35,7 @@ internal static class CoreRulesTests
         Run("agent application with evidence is recommendable", TestAgentRecommendation);
         Run("card city is compared with the configured city and ambiguous addresses remain reviewable", TestCityFilter);
         Run("reopening version 2 data reapplies the city filter while preserving dispositions", TestCityFilterUpgrade);
+        Run("default workbench saves beside the executable and reopens the same data", TestPortableStore);
         Run("experience selection matches multiple page bands and can be cleared", TestExperienceSelection);
         Run("missing or unfamiliar experience remains reviewable", TestUnknownExperience);
         Run("salary placeholders are treated as missing", TestSalaryPlaceholder);
@@ -79,6 +80,28 @@ internal static class CoreRulesTests
         {
             Environment.ExitCode = 1;
             Console.WriteLine("FAIL " + name + " | " + ex.GetType().FullName + " | " + ex.Message);
+        }
+    }
+
+    private static void TestPortableStore()
+    {
+        string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data");
+        string path = Path.Combine(directory, "workbench.json");
+        Assert(!Directory.Exists(directory), "portable store test requires an isolated executable directory");
+        try
+        {
+            WorkbenchStore store = WorkbenchStore.OpenDefault();
+            store.Data.Settings.SearchTerms = new List<string> { "Portable test search" };
+            store.Save();
+            Assert(File.Exists(path), "expected the data file beside the executable");
+            Assert(WorkbenchStore.OpenDefault().Data.Settings.SearchTerms.SequenceEqual(store.Data.Settings.SearchTerms),
+                "expected the same search settings after reopening");
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".tmp");
+            if (Directory.Exists(directory)) Directory.Delete(directory);
         }
     }
 
@@ -264,7 +287,7 @@ internal static class CoreRulesTests
 
     private static void TestCityFilterUpgrade()
     {
-        string path = Path.Combine(Path.GetTempPath(), "Tool17-city-upgrade-" + Guid.NewGuid().ToString("N") + ".json");
+        string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Tool17-city-upgrade-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
             WorkbenchStore old = new WorkbenchStore(path);
@@ -810,7 +833,7 @@ internal static class CoreRulesTests
         Assert(job.Availability == "active" && job.DetailStatus == "read" && job.DetailSalaryText == "8-12K" && job.Description.Contains("RAG"),
             "a failed detail check should preserve historical detail and leave hiring status separate");
 
-        string path = Path.Combine(Path.GetTempPath(), "Tool17-MissingDetail-" + Guid.NewGuid().ToString("N") + ".json");
+        string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Tool17-MissingDetail-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
             WorkbenchStore store = new WorkbenchStore(path);
@@ -945,7 +968,7 @@ internal static class CoreRulesTests
 
     private static void TestRecruiterActivityMergeAndPersistence()
     {
-        string path = Path.Combine(Path.GetTempPath(), "Tool17-recruiter-activity-" + Guid.NewGuid().ToString("N") + ".json");
+        string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Tool17-recruiter-activity-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
             DateTime earlier = new DateTime(2026, 12, 2, 15, 59, 0, DateTimeKind.Utc);
@@ -1010,7 +1033,7 @@ internal static class CoreRulesTests
 
     private static void TestTitleExclusionPersistence()
     {
-        string file = Path.Combine(Path.GetTempPath(), "Tool17-TitleExclusions-" + Guid.NewGuid().ToString("N") + ".json");
+        string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Tool17-TitleExclusions-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
             WorkbenchStore legacy = new WorkbenchStore(file);
@@ -1044,7 +1067,7 @@ internal static class CoreRulesTests
 
     private static void TestDescriptionKeywordPersistence()
     {
-        string path = Path.Combine(Path.GetTempPath(), "Tool17-DescriptionKeywords-" + Guid.NewGuid().ToString("N") + ".json");
+        string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Tool17-DescriptionKeywords-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
             WorkbenchStore legacy = new WorkbenchStore(path);

@@ -30,17 +30,19 @@ namespace Tool17
         private bool _paginationClickInProgress;
         private readonly string _browserDataFolder;
 
-        private static string PathForBrowserData()
-        {
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tool17JobWorkbench", "BrowserData");
-        }
-
         private async Task InitializeBrowserAsync()
         {
             try
             {
+                string localRuntime = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WebView2Runtime");
+                if (Directory.Exists(localRuntime) && !File.Exists(Path.Combine(localRuntime, "msedgewebview2.exe")))
+                    throw new FileNotFoundException("WebView2Runtime 目录缺少 msedgewebview2.exe，请放入完整的固定版运行时。");
                 Directory.CreateDirectory(_browserDataFolder);
-                _browser.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = _browserDataFolder };
+                _browser.CreationProperties = new CoreWebView2CreationProperties
+                {
+                    UserDataFolder = _browserDataFolder,
+                    BrowserExecutableFolder = Directory.Exists(localRuntime) ? localRuntime : null
+                };
                 await _browser.EnsureCoreWebView2Async();
                 CoreWebView2 core = _browser.CoreWebView2;
                 core.NavigationStarting += Browser_NavigationStarting;
@@ -57,7 +59,8 @@ namespace Tool17
             catch (Exception ex)
             {
                 _browserReady = false;
-                SetStatus("内置浏览器初始化失败：" + ex.Message + "。请确认已安装 Microsoft Edge WebView2 Runtime。", false);
+                SetStatus("内置浏览器初始化失败：" + ex.Message +
+                    "。请检查程序目录的 WebView2Runtime 或系统已有的 WebView2 Runtime。", false);
             }
         }
 

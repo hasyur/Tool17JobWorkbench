@@ -4,10 +4,10 @@
 
 ## 运行
 
-1. 从 `dist` 文件夹启动 `Tool17JobWorkbench.exe`。移动程序时请复制整个 `dist` 文件夹，包括 WebView2 DLL、原生加载器、`BossCollector.js` 和 `web` 文件夹。
-2. 需要 Windows x64、.NET Framework 4.6.2 或更新版本，以及 Microsoft Edge WebView2 Runtime。WebView2 Runtime 通常由 Edge 安装提供；若程序报告缺少 Runtime，请安装 Microsoft 官方 Evergreen Runtime 后再打开。
+1. 从可写的本地 `dist` 文件夹启动 `Tool17JobWorkbench.exe`。迁移到另一台主机时，关闭工作台，再复制整个 `dist` 文件夹。
+2. 需要 Windows x64 和 Windows 提供的 .NET Framework 4.6.2 或更新版本。内置网页优先使用 `dist\WebView2Runtime` 内的固定版 WebView2。如果该目录不存在，程序可以使用电脑已有的 WebView2，启动过程无需安装系统组件。
 3. 在“搜索设置”确认搜索方向、城市、BOSS 城市代码、薪资范围和工作经验。默认方向为 Agent应用开发、AI应用开发、智能体开发，厦门（101230200），8–12K/月。
-4. 首次使用时打开“BOSS 网页”标签，用你自己的账号正常登录，再点“立即更新”。程序不会接管其他 Edge 配置文件。
+4. 首次使用时打开“BOSS 网页”标签，用你自己的账号正常登录，再点“立即更新”。内置浏览器使用工作台自己的配置。换电脑后，BOSS 可能要求重新登录。
 
 成功完成首次更新后，如果开启了自动更新，程序会在运行期间每 12 小时更新一次。遇到登录/验证、网站页面无法识别或明确的 HTTP 403/429 拒绝时，本轮停止、保留原有职位并暂停自动更新；请在 BOSS 网页中手动处理，再点“立即更新”。普通网络超时或暂时连接失败会保留原结果，并按下一计划间隔再试，不会每 30 秒重试。“停止”会放弃尚未完成的整轮临时结果。
 
@@ -42,19 +42,33 @@
 - 同一台电脑同一用户只允许打开一个工作台实例，避免两个窗口用旧数据覆盖彼此。
 - “打开原职位”会切换到内置 BOSS 网页并使用工作台自己的登录会话，不会另开系统默认浏览器。
 
-本机数据保存在 `%LOCALAPPDATA%\Tool17JobWorkbench\workbench.json`。内置网页使用单独的 `%LOCALAPPDATA%\Tool17JobWorkbench\BrowserData` 配置目录，不读取其他浏览器配置文件。若数据文件损坏，程序会先备份原文件；备份失败时会阻止写入以保护原数据。
+## 数据与运行时目录
+
+- `dist\data\workbench.json` 保存职位、核验结果、处理记录和搜索设置。若文件损坏，程序会在同一目录备份原文件。备份失败时会阻止写入以保护原数据。
+- `dist\data\BrowserData` 保存工作台内置浏览器的登录配置和缓存。
+- `dist\WebView2Runtime` 放置从微软下载并解包的 x64 固定版 WebView2，`msedgewebview2.exe` 应直接位于该目录。Windows 10 上启用固定版时，请按微软文档为这个目录授予应用容器读取权限。[固定版 WebView2 配置](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution#the-fixed-version-runtime-distribution-mode)
+
+从旧版迁移时，先关闭旧工作台。把 `%LOCALAPPDATA%\Tool17JobWorkbench` 下的 `workbench.json` 和 `BrowserData` 放入新包的 `dist\data`，再首次运行新版。已有新版数据时保留当前文件，避免覆盖新记录。
+
+Git 分发应用代码和构建产物。个人数据、浏览器配置和额外下载的固定版运行时随本机目录复制。
 
 程序只访问普通 BOSS 网页并读取页面上已显示的 DOM，不调用私有接口，不自动发起聊天、投递或绕过登录/安全验证。若页面要求验证，请在内置网页中手动完成。
 
 ## 构建和本地规则检查
 
-使用 Windows PowerShell 和 .NET Framework 自带的 C# 编译器。构建需要已下载的 WebView2 SDK：
+使用 Windows PowerShell 和 Windows 上的 .NET Framework C# 编译器。默认使用项目 `dist` 内的 WebView2 DLL 和加载器。
+
+```powershell
+.\build.ps1
+```
+
+更新 WebView2 SDK 时，可显式指定已解包的 SDK 路径。
 
 ```powershell
 .\build.ps1 -SdkRoot 'C:\path\to\Microsoft.Web.WebView2\package'
 ```
 
-本项目使用 WebView2 SDK `1.0.4314.35`。构建后的 `dist` 文件夹可直接分发；目标电脑仍需安装 WebView2 Runtime。
+项目附带的 DLL 来自 WebView2 SDK `1.0.4314.35`。构建更新程序和静态文件，运行数据与固定版运行时放在相同分发目录内单独管理。
 
 运行不需要账号的规则回归：
 
