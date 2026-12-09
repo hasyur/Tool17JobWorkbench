@@ -54,8 +54,14 @@ namespace Tool17
         private bool _isSyncing;
 
         public WorkbenchForm()
+            : this(WorkbenchStore.OpenDefault(), PathForBrowserData())
         {
-            _store = WorkbenchStore.OpenDefault();
+        }
+
+        internal WorkbenchForm(WorkbenchStore store, string browserDataFolder)
+        {
+            _store = store;
+            _browserDataFolder = browserDataFolder;
             Text = "求职工作台 · BOSS 直聘职位筛选";
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(1080, 700);
@@ -71,6 +77,7 @@ namespace Tool17
             {
                 if (_scheduleTimer != null) _scheduleTimer.Stop();
                 if (_openedJobCheck != null) _openedJobCheck.Cancel();
+                StopLanWorkbench();
             };
             _scheduleTimer = new System.Windows.Forms.Timer();
             _scheduleTimer.Interval = 30000;
@@ -99,6 +106,7 @@ namespace Tool17
             _mainTabs.TabPages.Add(_workbenchPage);
             _mainTabs.TabPages.Add(_settingsPage);
             _mainTabs.TabPages.Add(_browserPage);
+            _mainTabs.TabPages.Add(BuildLanWorkbenchPage());
             root.Controls.Add(_mainTabs, 0, 1);
             _workbenchPage.Controls.Add(BuildWorkbenchPage());
             _settingsPage.Controls.Add(BuildSettingsPage());
@@ -566,12 +574,14 @@ namespace Tool17
                 _blockedCompaniesBox.Text = String.Join(Environment.NewLine, JobRules.CleanBlockedCompanies(settings.BlockedCompanies));
             _autoSyncBox.Checked = settings.AutoSync;
             _intervalBox.Value = Math.Min(_intervalBox.Maximum, Math.Max(_intervalBox.Minimum, settings.SyncIntervalHours));
+            _desktopSettingsBaseline = ReadSettingsFromFields();
         }
 
         private void RefreshAllViews()
         {
             DateTime nowUtc = DateTime.UtcNow;
             _activityViewsDate = JobRules.GetChinaDate(nowUtc);
+            InvalidateLanViews();
             Dictionary<JobRecord, DateTime> firstSeenDates = BuildCanonicalFirstSeenDates();
             foreach (string filter in _grids.Keys) RefreshGrid(filter, nowUtc, firstSeenDates);
             UpdateCounts();
@@ -580,7 +590,9 @@ namespace Tool17
 
         private void RefreshActivityViews(DateTime nowUtc)
         {
-            _activityViewsDate = JobRules.GetChinaDate(nowUtc);
+            DateTime date = JobRules.GetChinaDate(nowUtc);
+            if (_activityViewsDate != date) InvalidateLanViews();
+            _activityViewsDate = date;
             Dictionary<JobRecord, DateTime> firstSeenDates = BuildCanonicalFirstSeenDates();
             RefreshGrid("today", nowUtc, firstSeenDates, true);
             RefreshGrid("recommend", nowUtc, firstSeenDates, true);
@@ -589,6 +601,26 @@ namespace Tool17
         }
 
         private void RefreshGrid(string filter, DateTime nowUtc, Dictionary<JobRecord, DateTime> firstSeenDates, bool keepSelection = false)
+        {
+            RecruiterActivityFilter activityFilter = HasRecruiterActivityFilter(filter) ? _recruiterActivityFilter : RecruiterActivityFilter.Any;
+            List<DisplayEntry> entries = BuildDisplayEntries(filter, nowUtc, firstSeenDates, activityFilter);
+            _visibleEntries[filter] = entries;
+            DataGridView grid = _grids[filter];
+            DisplayEntry priorEntry = keepSelection && grid.CurrentRow != null ? grid.CurrentRow.DataBoundItem as DisplayEntry : null;
+            grid.DataSource = new BindingList<DisplayEntry>(entries);
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                DisplayEntry entry = row.DataBoundItem as DisplayEntry;
+                if (entry == null) continue;
+                if (entry.Primary.Decision == "recommend") row.DefaultCellStyle.ForeColor = Color.FromArgb(25, 91, 65);
+                else if (entry.Primary.Decision == "review") row.DefaultCellStyle.ForeColor = Color.FromArgb(131, 88, 18);
+                else row.DefaultCellStyle.ForeColor = Color.FromArgb(115, 120, 129);
+                if (priorEntry != null && entry.Members.Contains(priorEntry.Primary)) grid.CurrentCell = row.Cells[0];
+            }
+            _jobTabPages[filter].Text = GetFilterCaption(filter) + " (" + entries.Count + ")";
+        }
+
+        private List<DisplayEntry> BuildDisplayEntries(string filter, DateTime nowUtc, Dictionary<JobRecord, DateTime> firstSeenDates, RecruiterActivityFilter activityFilter)
         {
             Dictionary<string, List<JobRecord>> groups = new Dictionary<string, List<JobRecord>>(StringComparer.OrdinalIgnoreCase);
             foreach (JobRecord job in _store.Data.Jobs ?? Enumerable.Empty<JobRecord>())
@@ -604,7 +636,6 @@ namespace Tool17
                 }
                 group.Add(job);
             }
-            RecruiterActivityFilter activityFilter = HasRecruiterActivityFilter(filter) ? _recruiterActivityFilter : RecruiterActivityFilter.Any;
             List<DisplayEntry> entries = new List<DisplayEntry>();
             foreach (List<JobRecord> group in groups.Values)
             {
@@ -613,26 +644,12 @@ namespace Tool17
                 if (primary != null)
                     entries.Add(new DisplayEntry(group, primary, _store.Data.Settings, group.Min(job => firstSeenDates[job]), nowUtc));
             }
-            entries = entries.OrderByDescending(x => x.IsRecommended)
+            return entries.OrderByDescending(x => x.IsRecommended)
                 .ThenByDescending(x => x.IsNewToday)
                 .ThenByDescending(x => x.EffectiveFirstSeenUtc)
                 .ThenBy(x => x.QueryOrder)
                 .ThenBy(x => x.Primary.Title ?? String.Empty, StringComparer.CurrentCultureIgnoreCase)
                 .ToList();
-            _visibleEntries[filter] = entries;
-            DataGridView grid = _grids[filter];
-            DisplayEntry priorEntry = keepSelection && grid.CurrentRow != null ? grid.CurrentRow.DataBoundItem as DisplayEntry : null;
-            grid.DataSource = new BindingList<DisplayEntry>(entries);
-            foreach (DataGridViewRow row in grid.Rows)
-            {
-                DisplayEntry entry = row.DataBoundItem as DisplayEntry;
-                if (entry == null) continue;
-                if (entry.Primary.Decision == "recommend") row.DefaultCellStyle.ForeColor = Color.FromArgb(25, 91, 65);
-                else if (entry.Primary.Decision == "review") row.DefaultCellStyle.ForeColor = Color.FromArgb(131, 88, 18);
-                else row.DefaultCellStyle.ForeColor = Color.FromArgb(115, 120, 129);
-                if (priorEntry != null && entry.Members.Contains(priorEntry.Primary)) grid.CurrentCell = row.Cells[0];
-            }
-            _jobTabPages[filter].Text = GetFilterCaption(filter) + " (" + entries.Count + ")";
         }
 
         private bool MatchesFilter(JobRecord job, string filter, DateTime nowUtc, Dictionary<JobRecord, DateTime> firstSeenDates)
@@ -754,14 +771,33 @@ namespace Tool17
         private void SetDisposition(string disposition)
         {
             if (_selectedEntry == null) return;
+            try { SaveDisposition(_selectedEntry, disposition); }
+            catch (Exception ex) { ReportSaveFailure("本地保存失败：" + ex.Message); }
+        }
+
+        private void SaveDisposition(DisplayEntry entry, string disposition)
+        {
+            string[] previousDispositions = entry.Members.Select(job => job.Disposition).ToArray();
+            DateTime?[] previousDates = entry.Members.Select(job => job.DispositionAtUtc).ToArray();
+            const string message = "已更新职位处理状态";
             DateTime? time = disposition == "none" ? (DateTime?)null : DateTime.UtcNow;
-            foreach (JobRecord job in _selectedEntry.Members)
+            foreach (JobRecord job in entry.Members)
             {
                 job.Disposition = disposition;
                 job.DispositionAtUtc = time;
             }
-            SaveStore("已更新职位处理状态");
+            try { SaveStoreWithStatus(_isSyncing ? null : message); }
+            catch
+            {
+                for (int i = 0; i < entry.Members.Count; i++)
+                {
+                    entry.Members[i].Disposition = previousDispositions[i];
+                    entry.Members[i].DispositionAtUtc = previousDates[i];
+                }
+                throw;
+            }
             RefreshAllViews();
+            if (!_isSyncing) SetStatus(message, false);
         }
 
         private void ToggleSelectedCompanyBlock()
@@ -770,8 +806,7 @@ namespace Tool17
             string company = (_selectedEntry.Primary.Company ?? String.Empty).Trim();
             string normalized = JobRules.NormalizeCompanyName(company);
             if (normalized.Length == 0) return;
-            UserSettings settings = _store.Data.Settings;
-            if (settings.BlockedCompanies == null) settings.BlockedCompanies = new List<string>();
+            UserSettings settings = LanSettings.FromUserSettings(_store.Data.Settings).ToUserSettings();
             bool isBlocked = JobRules.IsCompanyBlocked(company, settings.BlockedCompanies);
             if (isBlocked)
                 settings.BlockedCompanies = settings.BlockedCompanies
@@ -779,11 +814,16 @@ namespace Tool17
             else
                 settings.BlockedCompanies.Add(company);
             settings.BlockedCompanies = JobRules.CleanBlockedCompanies(settings.BlockedCompanies);
-            foreach (JobRecord job in _store.Data.Jobs ?? new List<JobRecord>()) JobRules.Evaluate(job, settings);
-            if (_blockedCompaniesBox != null)
-                _blockedCompaniesBox.Text = String.Join(Environment.NewLine, settings.BlockedCompanies);
-            SaveStore(isBlocked ? "已解除公司屏蔽：" + company : "已屏蔽公司：" + company);
-            RefreshAllViews();
+            string message = isBlocked ? "已解除公司屏蔽：" + company : "已屏蔽公司：" + company;
+            try { SaveSettings(settings, message); }
+            catch (Exception ex)
+            {
+                ReportSaveFailure("本地保存失败：" + ex.Message);
+                return;
+            }
+            _blockedCompaniesBox.Text = String.Join(Environment.NewLine, settings.BlockedCompanies);
+            _desktopSettingsBaseline.BlockedCompanies = new List<string> { _blockedCompaniesBox.Text };
+            SetStatus(message, false);
         }
 
         private void UpdateCompanyBlockButton()
@@ -809,23 +849,33 @@ namespace Tool17
             await CheckOpenedJobAsync(_selectedEntry.Primary);
         }
 
-        private void SaveStore(string successMessage)
+        private void ReportSaveFailure(string message)
         {
-            try
+            if (_isSyncing) MessageBox.Show(this, message, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            else SetStatus(message, false);
+        }
+
+        private void SaveStoreWithStatus(string message)
+        {
+            string previousStatus = _store.Data.LastStatus;
+            DateTime? previousTime = _store.Data.LastStatusAtUtc;
+            if (message != null)
             {
-                _store.Data.LastStatus = successMessage;
+                _store.Data.LastStatus = message;
                 _store.Data.LastStatusAtUtc = DateTime.UtcNow;
-                _store.Save();
-                SetStatus(successMessage, true);
             }
-            catch (Exception ex)
+            try { _store.Save(); }
+            catch
             {
-                SetStatus("本地保存失败：" + ex.Message, false);
+                _store.Data.LastStatus = previousStatus;
+                _store.Data.LastStatusAtUtc = previousTime;
+                throw;
             }
         }
 
         private void SetStatus(string message, bool persist)
         {
+            if (_isSyncing) _lanCollectionStatus = message;
             _headlineStatus.Text = message;
             _statusBarText.Text = message;
             _statusBarTime.Text = DateTime.Now.ToString("HH:mm");
@@ -874,63 +924,93 @@ namespace Tool17
                 (due <= DateTime.UtcNow ? "（即将开始）" : String.Empty);
         }
 
-        private bool SaveSettingsFromFields(bool showToast)
+        private UserSettings _desktopSettingsBaseline;
+
+        private UserSettings ReadSettingsFromFields()
         {
-            if (_isSyncing) return false;
-            List<string> terms = (_termsBox.Text ?? String.Empty)
-                .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(x => x.Trim()).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            if (terms.Count == 0)
+            return new UserSettings
             {
-                MessageBox.Show(this, "至少填写一个搜索方向。", "搜索设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return false;
-            }
-            if (String.IsNullOrWhiteSpace(_cityBox.Text) || String.IsNullOrWhiteSpace(_cityCodeBox.Text))
-            {
-                MessageBox.Show(this, "请填写目标城市和对应的 BOSS 城市代码。", "搜索设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return false;
-            }
-            if (_salaryMinBox.Value > _salaryMaxBox.Value)
-            {
-                MessageBox.Show(this, "目标薪资下限不能高于上限。", "搜索设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return false;
-            }
-            UserSettings previousSettings = _store.Data.Settings;
-            List<JobRecord> previousJobs = _store.Data.Jobs;
-            UserSettings settings = new UserSettings
-            {
-                SearchTerms = terms,
-                DescriptionKeywords = JobRules.CleanKeywordTerms(_descriptionKeywordsBox.Lines),
-                ExcludedTitleTerms = JobRules.CleanKeywordTerms(_excludedTitleTermsBox.Lines),
-                BlockedCompanies = JobRules.CleanBlockedCompanies((_blockedCompaniesBox.Text ?? String.Empty)
-                    .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries)),
-                City = _cityBox.Text.Trim(),
-                CityCode = _cityCodeBox.Text.Trim(),
+                SearchTerms = new List<string> { _termsBox.Text },
+                DescriptionKeywords = _descriptionKeywordsBox.Lines.ToList(),
+                ExcludedTitleTerms = _excludedTitleTermsBox.Lines.ToList(),
+                BlockedCompanies = new List<string> { _blockedCompaniesBox.Text },
+                City = _cityBox.Text,
+                CityCode = _cityCodeBox.Text,
                 SalaryMinK = (int)_salaryMinBox.Value,
                 SalaryMaxK = (int)_salaryMaxBox.Value,
                 ExperienceFilters = _experienceBoxes.Where(box => box.Checked).Select(box => box.Text).ToList(),
                 AutoSync = _autoSyncBox.Checked,
                 SyncIntervalHours = (int)_intervalBox.Value
             };
+        }
+
+        private static IEnumerable<string> SplitSettingsTerms(IEnumerable<string> terms)
+        {
+            return (terms ?? Enumerable.Empty<string>()).SelectMany(value => (value ?? String.Empty)
+                .Split(new[] { '\r', '\n', ';', '；' }, StringSplitOptions.RemoveEmptyEntries));
+        }
+
+        private static string NormalizeAndValidateSettings(UserSettings settings)
+        {
+            settings.SearchTerms = SplitSettingsTerms(settings.SearchTerms).Select(x => x.Trim()).Where(x => x.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            settings.BlockedCompanies = JobRules.CleanBlockedCompanies(SplitSettingsTerms(settings.BlockedCompanies));
+            settings.DescriptionKeywords = JobRules.CleanKeywordTerms(settings.DescriptionKeywords);
+            settings.ExcludedTitleTerms = JobRules.CleanKeywordTerms(settings.ExcludedTitleTerms);
+            settings.City = (settings.City ?? String.Empty).Trim();
+            settings.CityCode = (settings.CityCode ?? String.Empty).Trim();
+            if (settings.SearchTerms.Count == 0) return "至少填写一个搜索方向。";
+            if (settings.City.Length == 0 || settings.CityCode.Length == 0) return "请填写目标城市和对应的 BOSS 城市代码。";
+            if (settings.SalaryMinK < 0 || settings.SalaryMinK > 300 || settings.SalaryMaxK < 1 || settings.SalaryMaxK > 300)
+                return "目标薪资下限应为 0–300K，上限应为 1–300K。";
+            if (settings.SalaryMinK > settings.SalaryMaxK) return "目标薪资下限不能高于上限。";
+            if (settings.SyncIntervalHours < 3 || settings.SyncIntervalHours > 72) return "自动更新间隔应为 3–72 小时。";
+            if (settings.ExperienceFilters == null || settings.ExperienceFilters.Except(JobRules.ExperienceOptions).Any())
+                return "工作经验包含未知选项。";
+            settings.ExperienceFilters = JobRules.ExperienceOptions.Where(settings.ExperienceFilters.Contains).ToList();
+            return null;
+        }
+
+        private void SaveSettings(UserSettings settings, string message = null)
+        {
+            UserSettings previousSettings = _store.Data.Settings;
+            List<JobRecord> previousJobs = _store.Data.Jobs;
             List<JobRecord> jobs = (previousJobs ?? new List<JobRecord>()).Where(job => job != null).Select(CloneRecord).ToList();
             foreach (JobRecord job in jobs) JobRules.Evaluate(job, settings);
             _store.Data.Settings = settings;
             _store.Data.Jobs = jobs;
             try
             {
-                _store.Save();
+                SaveStoreWithStatus(message);
             }
-            catch (Exception ex)
+            catch
             {
                 _store.Data.Settings = previousSettings;
                 _store.Data.Jobs = previousJobs;
+                throw;
+            }
+            if (!LanSettings.AreEqual(previousSettings, settings)) _lanSettingsRevision++;
+            RefreshAllViews();
+            UpdateNextUpdateLabel();
+        }
+
+        private bool SaveSettingsFromFields(bool showToast)
+        {
+            if (_isSyncing) return false;
+            UserSettings settings = ReadSettingsFromFields();
+            string validation = NormalizeAndValidateSettings(settings);
+            if (validation != null)
+            {
+                MessageBox.Show(this, validation, "搜索设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+            }
+            try { SaveSettings(settings); }
+            catch (Exception ex)
+            {
                 SetStatus("保存搜索设置失败：" + ex.Message, false);
                 return false;
             }
-            _descriptionKeywordsBox.Text = String.Join(Environment.NewLine, settings.DescriptionKeywords);
-            _excludedTitleTermsBox.Text = String.Join(Environment.NewLine, settings.ExcludedTitleTerms);
-            RefreshAllViews();
-            UpdateNextUpdateLabel();
+            PopulateSettings();
             if (showToast) SetStatus("搜索设置已保存，现有结果已按新条件重新筛选", false);
             return true;
         }
@@ -950,6 +1030,7 @@ namespace Tool17
         private void PersistFailureStatus(string message, bool showDialog)
         {
             _store.Data.LastStatus = message;
+            _store.Data.LastCollectionStatus = message;
             _store.Data.LastStatusAtUtc = DateTime.UtcNow;
             SetStatus(message, false);
             try { _store.Save(); }

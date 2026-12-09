@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>求职工作台</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+</head>
+<body>
+    <main class="product">
+        <header class="masthead">
+            <div>
+                <p class="eyebrow">BOSS 直聘</p>
+                <h1>求职工作台</h1>
+            </div>
+            <nav class="main-nav" aria-label="工作台" hidden>
+                <button type="button" id="show-jobs" aria-pressed="true">岗位</button>
+                <button type="button" id="show-settings" aria-pressed="false">搜索设置</button>
+            </nav>
+        </header>
+
+        <section id="access" class="access" aria-labelledby="access-title">
+            <h2 id="access-title">通过授权链接访问</h2>
+            <p id="access-message">请在 Windows 采集端复制工作台授权链接，并在这台设备的浏览器中打开完整链接。</p>
+        </section>
+
+        <section id="connection" class="connection" aria-label="采集状态" hidden>
+            <div class="source-status" data-tone="pending">
+                <span class="health-dot" aria-hidden="true"></span>
+                <div>
+                    <div class="source-heading">
+                        <strong id="host-status">正在连接采集主机</strong>
+                        <span class="subtle">最近成功采集 <time id="last-sync">暂无</time></span>
+                    </div>
+                    <p id="host-note" class="subtle"></p>
+                    <p id="host-action" class="subtle" hidden>请在 Windows 采集端打开 BOSS 网页，完成登录或处理提示，然后点击「立即更新」。</p>
+                </div>
+            </div>
+            <button type="button" id="refresh" class="outlined">刷新工作台</button>
+        </section>
+
+        <section id="jobs-panel" aria-label="岗位" hidden>
+            <nav class="job-tabs" aria-label="岗位分类">
+                <button type="button" data-view="today" aria-pressed="true">今日可聊</button>
+                <button type="button" data-view="recommend" aria-pressed="false">推荐</button>
+                <button type="button" data-view="review" aria-pressed="false">待核实</button>
+                <button type="button" data-view="excluded" aria-pressed="false">已排除</button>
+                <button type="button" data-view="offline" aria-pressed="false">已下线</button>
+                <button type="button" id="show-handled" aria-pressed="false" aria-controls="handled-tabs">已处理</button>
+            </nav>
+            <nav id="handled-tabs" class="handled-tabs" aria-label="已处理分类" hidden>
+                <button type="button" data-view="reviewed" aria-pressed="true">已复核</button>
+                <button type="button" data-view="contacted" aria-pressed="false">已联系</button>
+                <button type="button" data-view="skipped" aria-pressed="false">已跳过</button>
+            </nav>
+            <p id="job-notice" class="notice" role="status" hidden></p>
+
+            <div class="workspace">
+                <section id="list-panel" class="list-panel" aria-label="岗位列表">
+                    <h2 id="list-heading" class="list-heading" tabindex="-1">今日可聊</h2>
+                    <div id="job-list" class="job-list"></div>
+                    <div id="pagination" class="pagination" aria-label="列表分页" hidden>
+                        <button type="button" id="previous-page" class="outlined">上一页</button>
+                        <span id="page-label" class="subtle"></span>
+                        <button type="button" id="next-page" class="outlined">下一页</button>
+                    </div>
+                </section>
+                <article id="job-detail" class="detail" aria-label="岗位详情">
+                    <button type="button" id="back" class="back outlined">返回列表</button>
+                    <div id="detail-content"></div>
+                </article>
+            </div>
+        </section>
+
+        <section id="settings-panel" class="settings" aria-labelledby="settings-heading" hidden>
+            <header class="settings-header">
+                <h2 id="settings-heading">搜索设置</h2>
+                <button type="button" id="reload-settings" class="outlined">读取最新设置</button>
+            </header>
+            <p id="settings-notice" class="notice" role="status" hidden></p>
+            <form id="settings-form" hidden>
+                <fieldset>
+                    <legend>搜索条件</legend>
+                    <label class="field">搜索方向 <span class="subtle">每行一个</span>
+                        <textarea name="searchTerms" rows="4" required></textarea>
+                    </label>
+                    <div class="field-grid">
+                        <label class="field">目标城市<input name="city" type="text" required></label>
+                        <label class="field">BOSS 城市代码<input name="cityCode" type="text" inputmode="numeric" required></label>
+                    </div>
+                    <div class="field-grid">
+                        <label class="field">月薪下限（K）<input name="salaryMinK" type="number" min="0" max="300" required></label>
+                        <label class="field">月薪上限（K）<input name="salaryMaxK" type="number" min="1" max="300" required></label>
+                    </div>
+                    <p class="subtle">职位的招聘薪资与目标范围有重叠即可进入候选。</p>
+                    <fieldset class="experience">
+                        <legend>工作经验 <span class="subtle">可多选，留空保留所有年限</span></legend>
+                        <div class="options">
+                            <label><input name="experienceFilters" type="checkbox" value="经验不限">经验不限</label>
+                            <label><input name="experienceFilters" type="checkbox" value="在校/应届">在校/应届</label>
+                            <label><input name="experienceFilters" type="checkbox" value="1年以内">1年以内</label>
+                            <label><input name="experienceFilters" type="checkbox" value="1-3年">1-3年</label>
+                            <label><input name="experienceFilters" type="checkbox" value="3-5年">3-5年</label>
+                            <label><input name="experienceFilters" type="checkbox" value="5-10年">5-10年</label>
+                            <label><input name="experienceFilters" type="checkbox" value="10年以上">10年以上</label>
+                        </div>
+                    </fieldset>
+                </fieldset>
+                <fieldset>
+                    <legend>排除条件</legend>
+                    <label class="field">JD 关键词 <span class="subtle">每行一个，已读取的职位描述需命中任意一个词，留空关闭此条件</span>
+                        <textarea name="descriptionKeywords" rows="4"></textarea>
+                    </label>
+                    <label class="field">标题排除词 <span class="subtle">每行一个，标题命中任意一个词即排除</span>
+                        <textarea name="excludedTitleTerms" rows="3"></textarea>
+                    </label>
+                    <label class="field">屏蔽公司全名 <span class="subtle">每行一个，精确匹配公司名</span>
+                        <textarea name="blockedCompanies" rows="3"></textarea>
+                    </label>
+                </fieldset>
+                <fieldset>
+                    <legend>自动更新</legend>
+                    <label class="checkbox"><input name="autoSync" type="checkbox">采集端运行时自动更新</label>
+                    <label class="field compact">间隔（小时）<input name="syncIntervalHours" type="number" min="3" max="72" required></label>
+                </fieldset>
+                <div class="actions settings-actions">
+                    <button type="submit" id="save-settings" class="primary">保存设置</button>
+                    <button type="button" id="discard-settings" class="outlined">撤销未保存修改</button>
+                </div>
+            </form>
+        </section>
+    </main>
+</body>
+</html>

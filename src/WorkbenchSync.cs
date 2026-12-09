@@ -28,14 +28,19 @@ namespace Tool17
         private CancellationTokenSource _syncCancellation;
         private CancellationTokenSource _openedJobCheck;
         private bool _paginationClickInProgress;
+        private readonly string _browserDataFolder;
+
+        private static string PathForBrowserData()
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tool17JobWorkbench", "BrowserData");
+        }
 
         private async Task InitializeBrowserAsync()
         {
             try
             {
-                string dataFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tool17JobWorkbench", "BrowserData");
-                Directory.CreateDirectory(dataFolder);
-                _browser.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = dataFolder };
+                Directory.CreateDirectory(_browserDataFolder);
+                _browser.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = _browserDataFolder };
                 await _browser.EnsureCoreWebView2Async();
                 CoreWebView2 core = _browser.CoreWebView2;
                 core.NavigationStarting += Browser_NavigationStarting;
@@ -138,7 +143,8 @@ namespace Tool17
             if (!_browserReady || _browser.CoreWebView2 == null)
             {
                 _mainTabs.SelectedTab = _browserPage;
-                SetStatus("内置浏览器尚未就绪；请稍后重试或检查 WebView2 Runtime。", false);
+                _lanCollectionStatus = "内置浏览器尚未就绪；请稍后重试或检查 WebView2 Runtime。";
+                SetStatus(_lanCollectionStatus, false);
                 return;
             }
 
@@ -146,6 +152,7 @@ namespace Tool17
             _syncCancellation = new CancellationTokenSource();
             CancellationToken token = _syncCancellation.Token;
             UpdateButtonState(true);
+            SetStatus("正在开始采集。", false);
             if (userInitiated) _store.Data.SyncPaused = false;
             DateTime syncStartedUtc = DateTime.UtcNow;
             _store.Data.LastSyncAttemptUtc = syncStartedUtc;
@@ -325,6 +332,7 @@ namespace Tool17
                 List<JobRecord> previous = _store.Data.Jobs;
                 DateTime? previousSync = _store.Data.LastSyncUtc;
                 string previousStatus = _store.Data.LastStatus;
+                string previousCollectionStatus = _store.Data.LastCollectionStatus;
                 DateTime? previousStatusAt = _store.Data.LastStatusAtUtc;
                 List<JobRecord> working = (previous ?? new List<JobRecord>()).Select(CloneRecord).ToList();
                 List<JobRecord> updates = staged.Concat(historyDetailUpdates).ToList();
@@ -343,6 +351,7 @@ namespace Tool17
                 if (scrollLoaded > 0) done += "其中 " + scrollLoaded + " 张职位卡为下滚后加载。";
                 if (missingDetailCount > 0) done += "已记录 " + missingDetailCount + " 条详情页不存在的职位。";
                 _store.Data.LastStatus = done;
+                _store.Data.LastCollectionStatus = done;
                 _store.Data.LastStatusAtUtc = DateTime.UtcNow;
                 try { _store.Save(); }
                 catch
@@ -350,6 +359,7 @@ namespace Tool17
                     _store.Data.Jobs = previous;
                     _store.Data.LastSyncUtc = previousSync;
                     _store.Data.LastStatus = previousStatus;
+                    _store.Data.LastCollectionStatus = previousCollectionStatus;
                     _store.Data.LastStatusAtUtc = previousStatusAt;
                     throw;
                 }

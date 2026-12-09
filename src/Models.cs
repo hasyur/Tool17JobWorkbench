@@ -23,6 +23,7 @@ namespace Tool17
         [DataMember(Order = 6)] public string LastStatus { get; set; }
         [DataMember(Order = 7)] public DateTime? LastSyncAttemptUtc { get; set; }
         [DataMember(Order = 8)] public bool SyncPaused { get; set; }
+        [DataMember(Order = 9, EmitDefaultValue = false)] public string LastCollectionStatus { get; set; }
 
         public static WorkbenchData CreateDefault()
         {
