@@ -160,11 +160,11 @@
         else time.removeAttribute("datetime");
 
         source.dataset.tone = disconnected || paused || failed ? "warning" : "normal";
-        byId("host-status").textContent = disconnected ? "采集主机连接失败"
-            : state.collecting ? "正在采集 BOSS 职位"
-            : paused ? "采集需在主机处理"
-            : failed ? "上次采集未完成"
-            : "采集主机在线";
+        byId("host-status").textContent = disconnected ? "主机离线"
+            : state.collecting ? "采集中"
+            : paused ? "采集已暂停"
+            : failed ? "采集未完成"
+            : !state.lastSyncUtc ? "待首次采集" : "采集主机在线";
         byId("host-note").textContent = disconnected ? "请确认 Windows 采集端仍在运行，且设备可以访问采集主机。" : status;
         byId("host-action").hidden = disconnected || state.collecting || !needsHost;
     }
@@ -202,6 +202,7 @@
     function renderTabs() {
         const handled = Boolean(dispositions[view]);
         setPressed(byId("show-handled"), handled);
+        byId("show-handled").setAttribute("aria-expanded", String(handled));
         byId("handled-tabs").hidden = !handled;
         viewButtons.forEach(button => setPressed(button, button.dataset.view === view));
     }
@@ -220,7 +221,7 @@
     function clearDetail(text = "请选择一个岗位查看详情。") {
         detailRequest?.abort();
         jobDetail = null;
-        detail.replaceChildren(element("p", "empty", text));
+        detail.replaceChildren(...(text ? [element("p", "empty", text)] : []));
     }
 
     function changePage(nextView, nextOffset = 0, key = "", keepMobileDetail = false) {
@@ -232,6 +233,7 @@
         if (!keepMobileDetail) workspace.removeAttribute("data-mobile-detail");
         renderTabs();
         byId("list-heading").textContent = views[view][0];
+        byId("list-count").textContent = "";
         byId("pagination").hidden = true;
         jobList.replaceChildren(element("p", "empty", "正在读取岗位…"));
         clearDetail(key ? "正在读取岗位详情…" : undefined);
@@ -245,9 +247,25 @@
         });
     }
 
+    function hiringParts(value) {
+        const [label, checked] = (value || "待核验").split(" · ");
+        return {
+            label,
+            checked,
+            tone: label === "在招" ? "active" : label === "已下线" ? "closed" : "review"
+        };
+    }
+
+    function hiringLabel(state) {
+        const label = element("span", "hiring", state.label);
+        label.dataset.tone = state.tone;
+        return label;
+    }
+
     function renderList(page) {
         const [label, emptyText] = views[view];
-        byId("list-heading").textContent = label + " · " + page.total + " 个岗位";
+        byId("list-heading").textContent = label;
+        byId("list-count").textContent = page.total + " 个岗位";
         const sameItems = list && JSON.stringify(list.items) === JSON.stringify(page.items);
         if (!sameItems) {
             const focusedKey = document.activeElement?.dataset.key;
@@ -259,12 +277,29 @@
                 const top = element("span", "job-row-title");
                 top.append(element("strong", "", job.title || "未命名岗位"));
                 if (job.salary) top.append(element("span", "salary", job.salary));
-                const summary = [job.company, job.location, dispositions[job.disposition]].filter(Boolean).join(" · ");
+                const meta = element("span", "job-row-meta");
+                const summary = [job.company, job.location].filter(Boolean).join(" · ");
+                if (summary) meta.append(element("span", "job-row-company", summary));
+                meta.append(dispositions[job.disposition]
+                    ? element("span", "row-disposition", dispositions[job.disposition])
+                    : hiringLabel(hiringParts(job.hiring)));
                 row.append(top);
-                if (summary) row.append(element("span", "subtle", summary));
+                row.append(meta);
                 return row;
             });
-            jobList.replaceChildren(...(rows.length ? rows : [element("p", "empty", emptyText)]));
+            if (rows.length) {
+                jobList.replaceChildren(...rows);
+            } else {
+                const empty = element("div", "empty list-empty");
+                empty.append(element("p", "", emptyText));
+                if (view === "today") {
+                    const recommended = element("button", "outlined", "查看推荐");
+                    recommended.type = "button";
+                    recommended.addEventListener("click", () => void changePage("recommend"));
+                    empty.append(recommended);
+                }
+                jobList.replaceChildren(empty);
+            }
             jobList.scrollTop = scroll;
             if (focusedKey) rows.find(row => row.dataset.key === focusedKey)?.focus({ preventScroll: true });
         }
@@ -300,7 +335,7 @@
             if (selectedKey && (refreshDetail || !jobDetail)) {
                 await loadDetail({ focus: focusDetail });
             } else if (!selectedKey) {
-                clearDetail(views[view][1]);
+                clearDetail("");
             }
         } catch (error) {
             if (controller.signal.aborted || !token) return;
@@ -320,11 +355,28 @@
         return "";
     }
 
+    function detailFold(kind, label, content, expanded) {
+        const fold = element("details", "detail-fold");
+        fold.dataset.fold = kind;
+        fold.open = expanded;
+        fold.append(element("summary", "", label), content);
+        return fold;
+    }
+
+    function descriptionExcerpt(description) {
+        const lines = description.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        return lines.find(line => !/^(岗位职责|工作职责|工作内容|职位描述|岗位要求|任职要求)\s*[：:]?$/.test(line)) || "";
+    }
+
     function renderDetail(job, overview) {
         const focusedAction = document.activeElement?.dataset.disposition;
-        const title = element("h2", "", job.title || "未命名岗位");
+        const expanded = detail.dataset.jobKey === job.key
+            ? new Set(Array.from(detail.querySelectorAll("[data-fold][open]"), fold => fold.dataset.fold))
+            : new Set();
+        detail.dataset.jobKey = job.key;
+        const title = element("h2", "detail-title", job.title || "未命名岗位");
         title.tabIndex = -1;
-        const company = element("div");
+        const company = element("div", "detail-identity");
         company.append(title);
         const summary = [job.company, job.location].filter(Boolean).join(" · ");
         if (summary) company.append(element("p", "subtle detail-company", summary));
@@ -333,28 +385,49 @@
         if (job.salary) top.append(element("span", "salary", job.salary));
 
         const verification = element("div", "verification");
-        const hiring = job.hiring || "待核验";
-        const tone = hiring.startsWith("在招") ? "stamp" : "stamp warning";
-        verification.append(element("span", tone, hiring));
+        const hiring = hiringParts(job.hiring);
+        verification.append(hiringLabel(hiring));
+        if (hiring.checked) {
+            verification.append(element("span", "subtle", hiring.checked === "待核验" ? hiring.checked : "核验 " + hiring.checked));
+        }
         if (dispositions[job.disposition]) verification.append(element("strong", "", dispositions[job.disposition]));
         if (job.duplicateCount > 1) verification.append(element("span", "subtle", "同岗 " + job.duplicateCount + " 条记录"));
 
-        const evidence = element("section", "detail-section");
+        const evidence = element("section", "evidence");
         evidence.append(element("h3", "", "筛选依据"));
-        if (job.evidence?.length) {
+        const facts = job.evidence || [];
+        const reviewIndex = ["review", "excluded", "offline"].includes(overview)
+            ? facts.findIndex(fact => /^(排除|招聘状态)|需核实|待核实|详情页不存在|尚未读取|信息不足/.test(fact)) : -1;
+        const leadIndex = Math.max(0, reviewIndex);
+        const lead = facts[leadIndex] || "";
+        const abbreviated = lead.length > 92;
+        evidence.append(element("p", "evidence-lead", (abbreviated ? lead.slice(0, 92) + "…" : lead) || "暂无筛选依据"));
+        const additionalFacts = abbreviated ? facts : facts.filter((_, index) => index !== leadIndex);
+        if (additionalFacts.length) {
             const reasons = element("ul");
-            reasons.append(...job.evidence.map(reason => element("li", "", reason)));
-            evidence.append(reasons);
-        } else {
-            evidence.append(element("p", "", "暂无已记录的筛选依据。"));
+            reasons.append(...additionalFacts.map(reason => element("li", "", reason)));
+            evidence.append(detailFold(
+                "evidence", abbreviated ? "查看全部依据" : "其余依据（" + additionalFacts.length + "）",
+                reasons, expanded.has("evidence")
+            ));
         }
-        const description = element("section", "detail-section");
-        description.append(element("h3", "", "职位描述"), element("p", "description", job.description || "暂未读取到职位描述。"));
+        const description = element("section", "job-description");
+        if (job.description) {
+            const excerpt = descriptionExcerpt(job.description);
+            description.append(detailFold(
+                "description", "职位描述", element("p", "description", job.description), expanded.has("description")
+            ));
+            if (excerpt) description.append(element("p", "description-preview", excerpt));
+        } else {
+            description.append(element("p", "description-empty", "暂未读取到职位描述"));
+        }
 
-        const actions = element("div", "actions");
+        const actions = element("div", "actions detail-actions");
         const url = bossLink(job.url);
         if (url) {
-            const link = element("a", "link-button", "打开 BOSS 原链接");
+            const link = element("a", "link-button", "打开 BOSS");
+            link.append(element("span", "external-mark", "↗"));
+            link.lastChild.setAttribute("aria-hidden", "true");
             link.href = url;
             link.target = "_blank";
             link.rel = "noopener noreferrer";
@@ -364,18 +437,18 @@
             ? [["none", "撤销处理"]]
             : [["contacted", "标记已联系"], ["reviewed", "标记已复核"], ["skipped", "跳过"]];
         for (const [value, label] of choices) {
-            const button = element("button", value === "contacted" ? "primary" : "outlined", label);
+            const button = element("button", value === "contacted" ? "primary" : "quiet-action", label);
             button.type = "button";
             button.dataset.disposition = value;
             button.disabled = savingDisposition;
             actions.append(button);
         }
 
-        detail.replaceChildren(top, verification);
+        detail.replaceChildren(top, verification, actions);
         if (overview === "all") {
             detail.append(element("p", "subtle", "状态已变动，此岗位已移出当前分类。"));
         }
-        detail.append(evidence, description, actions);
+        detail.append(evidence, description);
         if (focusedAction) actions.querySelector('[data-disposition="' + focusedAction + '"]')?.focus({ preventScroll: true });
     }
 
